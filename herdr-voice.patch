@@ -1,0 +1,2166 @@
+Herdict: unofficial voice dictation changes to Herdr v0.9.5 (2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01).
+Herdr is licensed under Apache-2.0. The files below were modified or added by
+Herdict, which is not affiliated with or endorsed by the Herdr project.
+
+diff --git a/docs/next/website/src/data/config-reference.json b/docs/next/website/src/data/config-reference.json
+index f06507c..336e8b0 100644
+--- a/docs/next/website/src/data/config-reference.json
++++ b/docs/next/website/src/data/config-reference.json
+@@ -841,6 +841,12 @@
+           "default": "\"prefix+b\"",
+           "description": "Toggle sidebar collapse."
+         },
++        {
++          "key": "keys.voice_dictation",
++          "type": "keybinding",
++          "default": "[\"prefix+m\", \"f9\"]",
++          "description": "Start or stop local voice dictation into the active pane. Esc cancels."
++        },
+         {
+           "key": "keys.indexed.tabs",
+           "type": "string",
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index f55db19..fd1f9e4 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -40,6 +40,7 @@ mod terminal_sessions;
+ mod terminal_setup;
+ mod timer;
+ mod transport;
++mod voice;
+ 
+ #[cfg(test)]
+ use clipboard_forwarding::decode_clipboard_payload;
+@@ -496,6 +497,7 @@ async fn run_client_loop(
+     if let Some(shell) = state.shell.as_mut() {
+         shell.set_host_reports_key_releases(config.host_escape_disambiguation_active);
+         shell.set_host_erase_byte(crate::platform::terminal_erase_byte());
++        shell.enable_dictation();
+         shell.set_graphics_cell_size(initial_cell_width_px, initial_cell_height_px);
+         shell.set_endpoint_catalog(&endpoint_catalog.ssh);
+         shell.set_endpoint_methods_for(
+@@ -2321,6 +2323,7 @@ async fn run_client_loop(
+                             outcome.repaint |= repaint;
+                             outcome.actions.extend(actions);
+                         }
++                        shell.tick_dictation(now, &mut outcome);
+                         let (effects, notification_repaint) = shell.tick_notifications(now);
+                         outcome.repaint |= notification_repaint
+                             | shell.tick_copy_feedback(now)
+diff --git a/src/client/shell.rs b/src/client/shell.rs
+index 2d18044..1551dcf 100644
+--- a/src/client/shell.rs
++++ b/src/client/shell.rs
+@@ -10,6 +10,7 @@ mod composition;
+ mod config;
+ mod context_menu;
+ mod copy_mode;
++mod dictation;
+ mod endpoint_agent_state;
+ mod endpoint_agents;
+ mod endpoint_navigation;
+diff --git a/src/client/shell/actions.rs b/src/client/shell/actions.rs
+index 83819b0..2628e4a 100644
+--- a/src/client/shell/actions.rs
++++ b/src/client/shell/actions.rs
+@@ -10,6 +10,9 @@ impl ClientShellState {
+             crate::input::KeybindMatch::Action(crate::input::KeybindAction::Detach) => {
+                 outcome.detach = true;
+             }
++            crate::input::KeybindMatch::Action(crate::input::KeybindAction::VoiceDictation) => {
++                self.toggle_dictation(outcome);
++            }
+             crate::input::KeybindMatch::Action(crate::input::KeybindAction::ToggleSidebar) => {
+                 self.sidebar_collapsed = !self.sidebar_collapsed;
+                 self.sidebar_collapsed_manual = true;
+diff --git a/src/client/shell/composition.rs b/src/client/shell/composition.rs
+index b7ab4a9..caf87b6 100644
+--- a/src/client/shell/composition.rs
++++ b/src/client/shell/composition.rs
+@@ -171,7 +171,9 @@ impl ClientShellState {
+                     && self.navigation_target_valid(&pending.target)
+             });
+         if self.snapshot.is_none() || self.pane_surface.is_none() {
+-            return Some(self.compose_unavailable(cols, rows).into());
++            let mut frame = self.compose_unavailable(cols, rows);
++            self.render_dictation(&mut frame);
++            return Some(frame.into());
+         }
+         let snapshot = self.snapshot.as_deref()?;
+         // Do not compose a retained surface while waiting for its matching snapshot or
+@@ -720,6 +722,7 @@ impl ClientShellState {
+             self.hits.pane_splits.clear();
+             self.hits.popup = None;
+         }
++        self.render_dictation(&mut frame);
+         let graphics = self.compose_graphics(layout, &occlusion);
+         Some(crate::client::frame_output::ComposedFrame { frame, graphics })
+     }
+diff --git a/src/client/shell/dictation.rs b/src/client/shell/dictation.rs
+new file mode 100644
+index 0000000..a256348
+--- /dev/null
++++ b/src/client/shell/dictation.rs
+@@ -0,0 +1,697 @@
++//! The dictation bar in the focused pane's bottom-right corner: a microphone
++//! button that opens into cancel, waveform, timer and stop while in use.
++//!
++//! Two rules hold here. The microphone is never on without the bar on screen, and
++//! text is only inserted on its own into the pane where recording started.
++
++use std::sync::mpsc::{Receiver, TryRecvError};
++use std::time::{Duration, Instant};
++
++use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
++use ratatui::style::{Modifier, Style};
++
++use super::*;
++use crate::client::voice::{self, Recording, VoiceSetup};
++
++const BARS: usize = 12;
++const MAX_RECORDING: Duration = Duration::from_secs(600);
++const NOTICE_TIME: Duration = Duration::from_secs(4);
++const FRAME: Duration = Duration::from_millis(80);
++const POLL: Duration = Duration::from_millis(20);
++/// Recording stops when the bar could not be drawn for this long.
++const UNSEEN_LIMIT: Duration = Duration::from_secs(2);
++/// How long held text waits for a decision.
++const HOLD_TIME: Duration = Duration::from_secs(600);
++const PREVIEW: usize = 24;
++const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
++
++enum Phase {
++    Idle,
++    Recording {
++        recording: Recording,
++        started: Instant,
++        levels: [f32; BARS],
++    },
++    Transcribing {
++        result: Receiver<Result<String, String>>,
++        started: Instant,
++    },
++    Notice {
++        text: String,
++        until: Instant,
++    },
++    /// Text whose pane was no longer focused; only the user moves it.
++    Held {
++        text: String,
++        until: Instant,
++        /// The dictation key was pressed: the next letter decides.
++        choosing: bool,
++    },
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Held {
++    Insert,
++    Copy,
++    Discard,
++}
++
++/// The pane or popup that was focused when recording started.
++#[derive(Clone, PartialEq, Eq)]
++struct Target {
++    endpoint: ClientEndpointId,
++    boot: String,
++    popup: bool,
++    id: String,
++}
++
++/// Material Design icons from the Nerd Font symbols, drawn on one grid so they
++/// match in size, where the terminal has them; else symbols every font has.
++struct Icons {
++    mic: &'static str,
++    stop: &'static str,
++    close: &'static str,
++}
++
++const NERD_ICONS: Icons = Icons {
++    mic: "\u{f036c}",
++    stop: "\u{f04db}",
++    close: "\u{f0156}",
++};
++
++const PLAIN_ICONS: Icons = Icons {
++    mic: "●",
++    stop: "■",
++    close: "✕",
++};
++
++#[derive(Clone, Copy)]
++enum Ink {
++    Accent,
++    Red,
++    Yellow,
++    Text,
++    Muted,
++}
++
++pub(crate) struct Dictation {
++    setup: VoiceSetup,
++    phase: Phase,
++    /// Screen cells covered by the bar in the last composed frame.
++    area: Rect,
++    last_frame: Instant,
++    /// A press on the widget also owns the drag and release that follow it.
++    owns_mouse: bool,
++    target: Option<Target>,
++    /// When the bar was last drawn while recording.
++    seen: Instant,
++    /// Columns of the held-text choices in the last composed frame.
++    choices: Vec<(std::ops::Range<u16>, Held)>,
++    icons: Icons,
++}
++
++impl Dictation {
++    pub(crate) fn new(setup: VoiceSetup) -> Self {
++        let icons = if setup.nerd_icons {
++            NERD_ICONS
++        } else {
++            PLAIN_ICONS
++        };
++        Self {
++            icons,
++            setup,
++            phase: Phase::Idle,
++            area: Rect::default(),
++            last_frame: Instant::now(),
++            owns_mouse: false,
++            target: None,
++            seen: Instant::now(),
++            choices: Vec::new(),
++        }
++    }
++
++    fn notice(&mut self, text: impl Into<String>) {
++        self.phase = Phase::Notice {
++            text: text.into(),
++            until: Instant::now() + NOTICE_TIME,
++        };
++    }
++
++    fn start(&mut self) {
++        match Recording::start(&self.setup) {
++            Ok(recording) => {
++                self.seen = Instant::now();
++                self.phase = Phase::Recording {
++                    recording,
++                    started: Instant::now(),
++                    levels: [0.0; BARS],
++                }
++            }
++            Err(error) => self.notice(error),
++        }
++    }
++
++    fn stop(&mut self) {
++        match std::mem::replace(&mut self.phase, Phase::Idle) {
++            Phase::Recording { recording, .. } => {
++                self.phase = Phase::Transcribing {
++                    result: voice::transcribe_in_background(recording),
++                    started: Instant::now(),
++                }
++            }
++            other => self.phase = other,
++        }
++    }
++
++    fn toggle(&mut self) {
++        match self.phase {
++            Phase::Idle | Phase::Notice { .. } => self.start(),
++            Phase::Recording { .. } => self.stop(),
++            Phase::Transcribing { .. } => {}
++            Phase::Held {
++                ref mut choosing, ..
++            } => *choosing = true,
++        }
++    }
++
++    /// The bar, left to right. Every icon is followed by a space, so terminals
++    /// that enlarge symbols into free cells size them all alike. While active,
++    /// the first and last four cells are the buttons.
++    fn segments(&self) -> Vec<(String, Ink)> {
++        let icons = &self.icons;
++        let close = (format!(" {} ", icons.close), Ink::Muted);
++        match &self.phase {
++            Phase::Idle => vec![(format!(" {} ", icons.mic), Ink::Accent)],
++            Phase::Recording {
++                started, levels, ..
++            } => {
++                let wave: String = levels
++                    .iter()
++                    .map(|level| {
++                        const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
++                        BLOCKS[((level * 7.0).round() as usize).min(7)]
++                    })
++                    .collect();
++                let seconds = started.elapsed().as_secs();
++                vec![
++                    close,
++                    (format!("  {wave}"), Ink::Red),
++                    (
++                        format!("  {}:{:02}  ", seconds / 60, seconds % 60),
++                        Ink::Text,
++                    ),
++                    (format!(" {} ", icons.stop), Ink::Red),
++                ]
++            }
++            Phase::Transcribing { started, .. } => {
++                let step = (started.elapsed().as_millis() / FRAME.as_millis()) as usize;
++                vec![
++                    (format!(" {} ", SPINNER[step % SPINNER.len()]), Ink::Accent),
++                    ("Transcribing ".into(), Ink::Text),
++                    close,
++                ]
++            }
++            Phase::Notice { text, .. } => vec![(format!(" {text} "), Ink::Yellow)],
++            Phase::Held { .. } => self
++                .held_segments(true)
++                .into_iter()
++                .map(|(text, ink, _)| (text, ink))
++                .collect(),
++        }
++    }
++
++    /// The bar for held text, with the choice each part stands for.
++    fn held_segments(&self, preview: bool) -> Vec<(String, Ink, Option<Held>)> {
++        let Phase::Held { text, choosing, .. } = &self.phase else {
++            return Vec::new();
++        };
++        let mut start: String = text.chars().take(PREVIEW).collect();
++        if start.len() < text.len() {
++            start.push('…');
++        }
++        let title = if preview {
++            format!(" Held \"{start}\" ")
++        } else {
++            " Held ".into()
++        };
++        let (hint, keys) = if *choosing {
++            (String::new(), ["i ", "c ", "d "])
++        } else {
++            (" F9".into(), ["", "", ""])
++        };
++        vec![
++            (title, Ink::Yellow, None),
++            (
++                format!(" {}insert ", keys[0]),
++                Ink::Accent,
++                Some(Held::Insert),
++            ),
++            (format!(" {}copy ", keys[1]), Ink::Text, Some(Held::Copy)),
++            (
++                format!(" {}discard ", keys[2]),
++                Ink::Muted,
++                Some(Held::Discard),
++            ),
++            (format!("{hint} "), Ink::Muted, None),
++        ]
++    }
++}
++
++impl ClientShellState {
++    /// Shows the mic when a local speech engine is installed.
++    pub(crate) fn enable_dictation(&mut self) {
++        self.dictation = VoiceSetup::detect().map(Dictation::new);
++    }
++
++    /// Without a speech engine the dictation key belongs to the terminal.
++    pub(super) fn dictation_claims(&self, binding: &crate::input::KeybindMatch) -> bool {
++        self.dictation.is_some()
++            || !matches!(
++                binding,
++                crate::input::KeybindMatch::Action(crate::input::KeybindAction::VoiceDictation)
++            )
++    }
++
++    pub(super) fn toggle_dictation(&mut self, outcome: &mut ClientShellInput) {
++        let target = self.dictation_target();
++        if let Some(dictation) = self.dictation.as_mut() {
++            if matches!(dictation.phase, Phase::Idle | Phase::Notice { .. }) {
++                dictation.target = target;
++            }
++            dictation.toggle();
++            outcome.repaint = true;
++        }
++    }
++
++    /// Where typing goes right now.
++    fn dictation_target(&self) -> Option<Target> {
++        let (popup, id) = match &self.popup_terminal_id {
++            Some(id) => (true, id.clone()),
++            None if self.popup_pending => return None,
++            None => (false, self.focused_pane_id()?),
++        };
++        Some(Target {
++            endpoint: self.active_endpoint_id.clone(),
++            boot: self.snapshot.as_deref()?.boot_id.clone(),
++            popup,
++            id,
++        })
++    }
++
++    /// The focused pane or popup, if it can take a paste right now.
++    fn dictation_ready_target(&self) -> Option<Target> {
++        let online =
++            self.endpoint_status(&self.active_endpoint_id) == Some(ClientEndpointStatus::Online);
++        self.dictation_target()
++            .filter(|_| online && self.overlay.is_none() && self.mode == ClientShellMode::Terminal)
++    }
++
++    /// Keys that act on a running or finished dictation, wherever typing goes.
++    pub(super) fn dictation_key(
++        &mut self,
++        key: &crate::input::TerminalKey,
++        outcome: &mut ClientShellInput,
++    ) -> bool {
++        if matches!(key.code, KeyCode::Modifier(_)) {
++            return false;
++        }
++        let toggle = matches!(
++            crate::input::resolve_direct_binding(&self.config.keybinds.keybinds, key),
++            Some(crate::input::KeybindMatch::Action(
++                crate::input::KeybindAction::VoiceDictation
++            ))
++        );
++        let Some(dictation) = self.dictation.as_mut() else {
++            return false;
++        };
++        match &mut dictation.phase {
++            Phase::Idle | Phase::Notice { .. } => false,
++            Phase::Recording { .. } | Phase::Transcribing { .. } => {
++                if toggle {
++                    self.toggle_dictation(outcome);
++                }
++                toggle
++            }
++            Phase::Held { choosing, .. } => {
++                if !*choosing {
++                    *choosing = toggle;
++                    outcome.repaint |= toggle;
++                    return toggle;
++                }
++                *choosing = false;
++                outcome.repaint = true;
++                let choice = match key.code {
++                    KeyCode::Char('i') => Held::Insert,
++                    KeyCode::Char('c') => Held::Copy,
++                    KeyCode::Char('d') => Held::Discard,
++                    KeyCode::Esc => return true,
++                    _ => return toggle,
++                };
++                self.resolve_held(choice, outcome);
++                true
++            }
++        }
++    }
++
++    /// Carries out what the user chose for held text.
++    fn resolve_held(&mut self, choice: Held, outcome: &mut ClientShellInput) {
++        let target = self.dictation_ready_target();
++        let Some(dictation) = self.dictation.as_mut() else {
++            return;
++        };
++        let Phase::Held { text, .. } = &dictation.phase else {
++            return;
++        };
++        let text = text.clone();
++        match (choice, target) {
++            // Nothing can take a paste (a menu is open, say): keep holding.
++            (Held::Insert, None) => {}
++            (Held::Insert, Some(target)) => {
++                dictation.phase = Phase::Idle;
++                paste(target, text, outcome);
++            }
++            (Held::Copy, _) => {
++                dictation.notice("Copied to clipboard");
++                outcome
++                    .actions
++                    .push(ClientShellAction::ClipboardWrite(text.into_bytes()));
++            }
++            (Held::Discard, _) => dictation.phase = Phase::Idle,
++        }
++        outcome.repaint = true;
++    }
++
++    /// Esc cancels an active recording or transcription and is not forwarded.
++    pub(super) fn cancel_dictation(&mut self) -> bool {
++        match self.dictation.as_mut() {
++            Some(dictation)
++                if matches!(
++                    dictation.phase,
++                    Phase::Recording { .. } | Phase::Transcribing { .. }
++                ) =>
++            {
++                dictation.phase = Phase::Idle;
++                true
++            }
++            _ => false,
++        }
++    }
++
++    pub(super) fn handle_dictation_mouse(
++        &mut self,
++        mouse: MouseEvent,
++        outcome: &mut ClientShellInput,
++    ) -> bool {
++        let menu = self.overlay.is_some();
++        let target = self.dictation_target();
++        let Some(dictation) = self.dictation.as_mut() else {
++            return false;
++        };
++        match mouse.kind {
++            // The idle button is hidden under menus; a running dictation is not.
++            MouseEventKind::Down(MouseButton::Left)
++                if !(menu && matches!(dictation.phase, Phase::Idle))
++                    && super::contains(dictation.area, (mouse.column, mouse.row)) =>
++            {
++                dictation.owns_mouse = true;
++                outcome.repaint = true;
++                let offset = mouse.column - dictation.area.x;
++                let width = dictation.area.width;
++                match dictation.phase {
++                    Phase::Idle => {
++                        dictation.target = target;
++                        dictation.start();
++                    }
++                    Phase::Recording { .. } if offset < 4 => dictation.phase = Phase::Idle,
++                    Phase::Recording { .. } if offset + 4 >= width => dictation.stop(),
++                    Phase::Transcribing { .. } if offset + 4 >= width => {
++                        dictation.phase = Phase::Idle;
++                    }
++                    Phase::Notice { .. } => dictation.phase = Phase::Idle,
++                    Phase::Recording { .. } | Phase::Transcribing { .. } => {}
++                    Phase::Held { .. } => {
++                        let choice = dictation
++                            .choices
++                            .iter()
++                            .find(|(columns, _)| columns.contains(&mouse.column))
++                            .map(|(_, choice)| *choice);
++                        if let Some(choice) = choice {
++                            self.resolve_held(choice, outcome);
++                        }
++                    }
++                }
++                true
++            }
++            MouseEventKind::Drag(MouseButton::Left) => dictation.owns_mouse,
++            MouseEventKind::Up(MouseButton::Left) => std::mem::take(&mut dictation.owns_mouse),
++            _ => false,
++        }
++    }
++
++    pub(crate) fn dictation_timer(&self) -> Option<Duration> {
++        match self.dictation.as_ref()?.phase {
++            Phase::Recording { .. } => Some(FRAME),
++            Phase::Transcribing { .. } => Some(POLL),
++            Phase::Held { .. } => Some(Duration::from_secs(1)),
++            Phase::Idle | Phase::Notice { .. } => None,
++        }
++    }
++
++    /// Advances the animation and delivers a finished transcript.
++    pub(crate) fn tick_dictation(&mut self, now: Instant, outcome: &mut ClientShellInput) {
++        let Some(dictation) = self.dictation.as_mut() else {
++            return;
++        };
++        let new_frame = now.saturating_duration_since(dictation.last_frame) >= FRAME;
++        if new_frame {
++            dictation.last_frame = now;
++        }
++        match &mut dictation.phase {
++            Phase::Idle => {}
++            Phase::Notice { until, .. } => {
++                if now >= *until {
++                    dictation.phase = Phase::Idle;
++                    outcome.repaint = true;
++                }
++            }
++            Phase::Held { until, .. } => {
++                if now >= *until {
++                    dictation.notice("Held text expired");
++                    outcome.repaint = true;
++                }
++            }
++            Phase::Recording {
++                recording,
++                started,
++                levels,
++            } => {
++                if now.saturating_duration_since(dictation.seen) >= UNSEEN_LIMIT {
++                    dictation.stop();
++                    outcome.repaint = true;
++                } else if recording.exited() {
++                    dictation.notice("Microphone stopped - check the input device");
++                    outcome.repaint = true;
++                } else if started.elapsed() >= MAX_RECORDING {
++                    dictation.stop();
++                    outcome.repaint = true;
++                } else if new_frame {
++                    levels.rotate_left(1);
++                    levels[BARS - 1] = recording.level();
++                    outcome.repaint = true;
++                }
++            }
++            Phase::Transcribing { result, .. } => match result.try_recv() {
++                Ok(Ok(text)) => {
++                    dictation.phase = Phase::Idle;
++                    self.deliver_transcript(text, outcome);
++                    outcome.repaint = true;
++                }
++                Ok(Err(error)) => {
++                    dictation.notice(error);
++                    outcome.repaint = true;
++                }
++                Err(TryRecvError::Disconnected) => {
++                    dictation.notice("Transcription failed");
++                    outcome.repaint = true;
++                }
++                Err(TryRecvError::Empty) => outcome.repaint |= new_frame,
++            },
++        }
++    }
++
++    /// Inserts into the pane where recording started if it is still the focused
++    /// one, and holds the text otherwise. A paste never submits.
++    fn deliver_transcript(&mut self, text: String, outcome: &mut ClientShellInput) {
++        let ready = self.dictation_ready_target();
++        let Some(dictation) = self.dictation.as_mut() else {
++            return;
++        };
++        match ready.filter(|ready| Some(ready) == dictation.target.as_ref()) {
++            Some(target) => paste(target, text, outcome),
++            None => {
++                dictation.phase = Phase::Held {
++                    text,
++                    until: Instant::now() + HOLD_TIME,
++                    choosing: false,
++                }
++            }
++        }
++    }
++
++    /// Draws the bar over the composed frame and records where it is.
++    pub(super) fn render_dictation(&mut self, frame: &mut FrameData) {
++        let focused = self.focused_pane_id();
++        let menu = self.overlay.is_some();
++        let Some(dictation) = self.dictation.as_mut() else {
++            return;
++        };
++        dictation.area = Rect::default();
++        dictation.choices.clear();
++        if menu && matches!(dictation.phase, Phase::Idle) {
++            return;
++        }
++        let pane = self.hits.popup.as_ref().or_else(|| {
++            self.hits
++                .panes
++                .iter()
++                .find(|pane| Some(&pane.pane_id) == focused.as_ref())
++        });
++        // The bar's right end, row and leftmost column inside the pane.
++        let place = pane.and_then(|pane| {
++            // On the bottom border when there is one, so no terminal text is hidden.
++            let bordered = pane.rect.bottom() > pane.inner_rect.bottom();
++            let (right, bottom) = if bordered {
++                (pane.rect.right().saturating_sub(1), pane.rect.bottom())
++            } else {
++                (pane.inner_rect.right(), pane.inner_rect.bottom())
++            };
++            Some((right, bottom.checked_sub(1)?, pane.rect.x))
++        });
++        let held = matches!(dictation.phase, Phase::Held { .. });
++        let width_of = |segments: &[(String, Ink, Option<Held>)]| {
++            segments
++                .iter()
++                .map(|(text, ..)| text.width())
++                .sum::<usize>() as u16
++        };
++        let mut segments: Vec<(String, Ink, Option<Held>)> = if held {
++            dictation.held_segments(true)
++        } else {
++            dictation
++                .segments()
++                .into_iter()
++                .map(|(text, ink)| (text, ink, None))
++                .collect()
++        };
++        let room = |(right, _, left): (u16, u16, u16)| right.saturating_sub(left);
++        // An active dictation must be seen: without room in a pane (menu,
++        // reconnect, narrow split) it moves to the corner of the screen.
++        let needed = match dictation.phase {
++            Phase::Idle => 3,
++            // held text needs all of its choices
++            Phase::Held { .. } => width_of(&dictation.held_segments(false)),
++            _ => 4,
++        };
++        let corner = (!matches!(dictation.phase, Phase::Idle))
++            .then(|| Some((frame.width, frame.height.checked_sub(1)?, 0)))
++            .flatten();
++        let Some(chosen) = place.filter(|&place| room(place) >= needed).or(corner) else {
++            return;
++        };
++        // Drop the preview of held text before any of its choices.
++        if held && room(chosen) < width_of(&segments) {
++            segments = dictation.held_segments(false);
++        }
++        let width = width_of(&segments);
++        let (right, row, left) = chosen;
++        let width = width.min(right.saturating_sub(left));
++        if width == 0 {
++            return;
++        }
++        let area = Rect::new(right - width, row, width, 1);
++        let Some(mut buffer) = frame.to_ratatui_buffer() else {
++            return;
++        };
++        if !buffer.area.contains((area.x, area.y).into())
++            || !buffer.area.contains((area.right() - 1, area.y).into())
++        {
++            return;
++        }
++        // No fill: the bar sits on whatever the line is painted with.
++        let behind = buffer[(area.x, area.y)].bg;
++        for x in area.x..area.right() {
++            buffer[(x, area.y)].reset();
++            buffer[(x, area.y)].set_bg(behind);
++        }
++        let palette = &self.config.palette;
++        let mut x = area.x;
++        for (text, ink, choice) in segments {
++            if x >= area.right() {
++                break;
++            }
++            let color = match ink {
++                Ink::Accent => palette.accent,
++                Ink::Red => palette.red,
++                Ink::Yellow => palette.yellow,
++                Ink::Text => palette.text,
++                Ink::Muted => palette.overlay1,
++            };
++            let style = Style::default()
++                .fg(color)
++                .bg(behind)
++                .add_modifier(Modifier::BOLD);
++            let end = buffer
++                .set_stringn(x, area.y, text, usize::from(area.right() - x), style)
++                .0;
++            if let Some(choice) = choice {
++                dictation.choices.push((x..end, choice));
++            }
++            x = end;
++        }
++        let cursor = frame
++            .cursor
++            .clone()
++            .filter(|cursor| !super::contains(area, (cursor.x, cursor.y)));
++        frame.replace_from_ratatui_buffer_preserving_effects(&buffer, cursor);
++        dictation.area = area;
++        if matches!(dictation.phase, Phase::Recording { .. }) {
++            dictation.seen = Instant::now();
++        }
++    }
++
++    /// Whether a fast-path pane patch would paint over the bar.
++    pub(super) fn dictation_blocks_patch(&self, patch: &crate::protocol::PaneSurfacePatch) -> bool {
++        let Some(area) = self
++            .dictation
++            .as_ref()
++            .map(|dictation| dictation.area)
++            .filter(|area| !area.is_empty())
++        else {
++            return false;
++        };
++        let (cols, rows) = self.last_composed_size.unwrap_or_default();
++        let origin = self.layout(cols, rows).pane_surface;
++        patch.rows.iter().any(|row| {
++            let x = origin.x.saturating_add(row.x);
++            origin.y.saturating_add(row.y) == area.y
++                && x < area.right()
++                && x.saturating_add(row.cells.len() as u16) > area.x
++        })
++    }
++}
++
++fn paste(target: Target, text: String, outcome: &mut ClientShellInput) {
++    let destination = if target.popup {
++        ClientInputTarget::Popup(target.id)
++    } else {
++        ClientInputTarget::Pane(target.id)
++    };
++    super::push_target_event(
++        destination,
++        ClientPaneInputEvent::Paste(format!("{text} ")),
++        outcome,
++    );
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/client/shell/dictation/tests.rs b/src/client/shell/dictation/tests.rs
+new file mode 100644
+index 0000000..7d3ce1f
+--- /dev/null
++++ b/src/client/shell/dictation/tests.rs
+@@ -0,0 +1,482 @@
++//! Drives the widget through the real shell: compose, click, tick, inspect.
++
++use std::path::Path;
++
++use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
++use ratatui::buffer::Buffer;
++
++use super::*;
++use crate::client::shell::tests::{snapshot, surface};
++use crate::protocol::{ClientPaneInputEvent, FrameData, SurfaceRect};
++
++const COLS: u16 = 100;
++const ROWS: u16 = 30;
++
++fn fake_setup(dir: &Path, engine_body: &str) -> VoiceSetup {
++    use std::os::unix::fs::PermissionsExt;
++    std::fs::create_dir_all(dir).unwrap();
++    let engine = dir.join("engine");
++    std::fs::write(&engine, format!("#!/bin/sh\n{engine_body}\n")).unwrap();
++    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
++    let recorder = dir.join("recorder");
++    // one second of a loud signal, then keep "recording" until killed
++    std::fs::write(
++        &recorder,
++        "#!/bin/sh\nhead -c 32000 /dev/zero | tr '\\0' 'A'\nexec sleep 30\n",
++    )
++    .unwrap();
++    std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
++    VoiceSetup {
++        engine,
++        model: dir.join("model"),
++        engine_args: Vec::new(),
++        recorder: vec![recorder.display().to_string()],
++        replacements: dir.join("replacements"),
++        nerd_icons: true,
++    }
++}
++
++struct Fixture {
++    state: ClientShellState,
++    dir: std::path::PathBuf,
++}
++
++impl Drop for Fixture {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++fn fixture(name: &str, engine_body: &str) -> Fixture {
++    let dir = std::env::temp_dir().join(format!("herdr-dictation-{name}-{}", std::process::id()));
++    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
++    state.set_snapshot(Box::new(snapshot()));
++    let mut pane = surface();
++    pane.frame = FrameData::from_ratatui_buffer_with_hyperlinks(
++        &Buffer::empty(Rect::new(0, 0, 60, 12)),
++        None,
++        &[],
++    );
++    let rect = SurfaceRect {
++        x: 0,
++        y: 0,
++        width: 60,
++        height: 12,
++    };
++    pane.panes[0].rect = rect;
++    pane.panes[0].inner_rect = rect;
++    state.set_pane_surface(pane);
++    state.dictation = Some(Dictation::new(fake_setup(&dir, engine_body)));
++    Fixture { state, dir }
++}
++
++impl Fixture {
++    /// Composes a frame and returns the bar's screen area and its text.
++    fn draw(&mut self) -> (Rect, String) {
++        let frame = self.state.compose(COLS, ROWS).expect("frame").frame;
++        let area = self.state.dictation.as_ref().unwrap().area;
++        let text = (area.x..area.right())
++            .map(|x| {
++                frame.cells[usize::from(area.y) * usize::from(COLS) + usize::from(x)]
++                    .symbol
++                    .clone()
++            })
++            .collect();
++        (area, text)
++    }
++
++    fn click(&mut self, x: u16, y: u16) -> ClientShellInput {
++        let mut outcome = ClientShellInput::default();
++        for kind in [
++            MouseEventKind::Down(MouseButton::Left),
++            MouseEventKind::Up(MouseButton::Left),
++        ] {
++            let event = MouseEvent {
++                kind,
++                column: x,
++                row: y,
++                modifiers: KeyModifiers::NONE,
++            };
++            self.state.handle_mouse(event, &mut outcome);
++        }
++        outcome
++    }
++
++    fn settle(&mut self) -> ClientShellInput {
++        let mut outcome = ClientShellInput::default();
++        let deadline = Instant::now() + Duration::from_secs(10);
++        while matches!(
++            self.state.dictation.as_ref().unwrap().phase,
++            Phase::Transcribing { .. }
++        ) {
++            assert!(Instant::now() < deadline, "transcription did not finish");
++            std::thread::sleep(Duration::from_millis(10));
++            self.state.tick_dictation(Instant::now(), &mut outcome);
++        }
++        outcome
++    }
++
++    /// Waits for the fake recorder; a new script can be slow to start.
++    fn await_audio(&self) {
++        let deadline = Instant::now() + Duration::from_secs(10);
++        loop {
++            match &self.state.dictation.as_ref().unwrap().phase {
++                Phase::Recording { recording, .. } if recording.level() > 0.0 => break,
++                _ => assert!(Instant::now() < deadline, "no audio from the recorder"),
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++    }
++
++    fn is_idle(&self) -> bool {
++        matches!(self.state.dictation.as_ref().unwrap().phase, Phase::Idle)
++    }
++}
++
++fn pasted(outcome: &ClientShellInput) -> Vec<(String, ClientPaneInputEvent)> {
++    outcome
++        .requests
++        .iter()
++        .flat_map(|request| match request {
++            ClientMessage::ClientShellPaneInput { pane_id, events } => events
++                .iter()
++                .map(|event| (pane_id.clone(), event.clone()))
++                .collect(),
++            _ => Vec::new(),
++        })
++        .collect()
++}
++
++#[test]
++fn click_record_stop_pastes_into_the_focused_pane_without_submitting() {
++    let mut f = fixture("paste", "printf 'Hallo\\nworld\\n'");
++    let (area, idle) = f.draw();
++    assert!(idle.contains('\u{f036c}'), "{idle:?}");
++    let pane = f.state.hits.panes[0].inner_rect;
++    assert_eq!((area.right(), area.bottom()), (pane.right(), pane.bottom()));
++    assert_eq!(area.width, 3);
++
++    f.click(area.x + 1, area.y);
++    f.await_audio();
++    let (area, recording) = f.draw();
++    assert!(
++        recording.contains('\u{f0156}')
++            && recording.contains('\u{f04db}')
++            && recording.contains("0:0"),
++        "{recording:?}"
++    );
++    assert_eq!((area.right(), area.bottom()), (pane.right(), pane.bottom()));
++
++    let stop = f.click(area.right() - 2, area.y);
++    assert!(pasted(&stop).is_empty());
++    let outcome = f.settle();
++    assert_eq!(
++        pasted(&outcome),
++        vec![(
++            "pane_1".to_owned(),
++            ClientPaneInputEvent::Paste("Hallo world ".to_owned())
++        )]
++    );
++    assert!(f.is_idle());
++}
++
++#[test]
++fn cancel_button_and_escape_discard_the_recording() {
++    let mut f = fixture("cancel", "echo never");
++    let (area, _) = f.draw();
++    f.click(area.x + 1, area.y);
++    let (area, _) = f.draw();
++    f.click(area.x + 1, area.y);
++    assert!(f.is_idle());
++
++    let (area, _) = f.draw();
++    f.click(area.x + 1, area.y);
++    let escape = f.state.handle_input_bytes(b"\x1b[27u");
++    assert!(f.is_idle());
++    assert!(pasted(&escape).is_empty(), "Esc must not reach the pane");
++
++    let escape = f.state.handle_input_bytes(b"\x1b[27u");
++    assert_eq!(pasted(&escape).len(), 1, "Esc passes through when idle");
++}
++
++#[test]
++fn keybinding_starts_and_stops() {
++    let mut f = fixture("keys", "echo test");
++    let prefix_m = b"\x02m";
++    f.state.handle_input_bytes(prefix_m);
++    assert!(f.draw().1.contains('\u{f04db}'));
++    f.await_audio();
++    f.state.handle_input_bytes(prefix_m);
++    assert_eq!(pasted(&f.settle()).len(), 1);
++}
++
++#[test]
++fn engine_failure_is_shown_and_nothing_is_typed() {
++    let mut f = fixture("failure", "exit 3");
++    let mut outcome = ClientShellInput::default();
++    f.state.toggle_dictation(&mut outcome);
++    f.await_audio();
++    f.state.toggle_dictation(&mut outcome);
++    assert!(pasted(&f.settle()).is_empty());
++    assert!(f.draw().1.contains("engine failed"));
++}
++
++#[test]
++fn no_engine_means_no_button() {
++    let mut f = fixture("absent", "echo x");
++    f.state.dictation = None;
++    let frame = f.state.compose(COLS, ROWS).expect("frame").frame;
++    assert!(frame.cells.iter().all(|cell| cell.symbol != "\u{f036c}"));
++    let f9 = f.state.handle_input_bytes(b"\x1b[20~");
++    assert_eq!(pasted(&f9).len(), 1, "F9 passes through without an engine");
++}
++
++#[test]
++fn f9_starts_and_stops() {
++    let mut f = fixture("f9", "echo test");
++    let f9 = b"\x1b[20~";
++    assert!(pasted(&f.state.handle_input_bytes(f9)).is_empty());
++    assert!(f.draw().1.contains('\u{f04db}'));
++    f.await_audio();
++    assert!(pasted(&f.state.handle_input_bytes(f9)).is_empty());
++    assert_eq!(pasted(&f.settle()).len(), 1);
++}
++
++impl Fixture {
++    /// Records, runs `meanwhile`, stops, and returns what delivery sent out.
++    fn dictate(&mut self, meanwhile: impl FnOnce(&mut ClientShellState)) -> ClientShellInput {
++        let mut outcome = ClientShellInput::default();
++        self.draw();
++        self.state.toggle_dictation(&mut outcome);
++        self.await_audio();
++        meanwhile(&mut self.state);
++        self.state.toggle_dictation(&mut outcome);
++        self.settle()
++    }
++
++    fn is_held(&self) -> bool {
++        matches!(
++            self.state.dictation.as_ref().unwrap().phase,
++            Phase::Held { .. }
++        )
++    }
++
++    fn keys(&mut self, bytes: &[u8]) -> ClientShellInput {
++        self.state.handle_input_bytes(bytes)
++    }
++
++    /// Clicks the held-text choice in the drawn bar.
++    fn choose(&mut self, choice: Held) -> ClientShellInput {
++        let (area, _) = self.draw();
++        let column = self
++            .state
++            .dictation
++            .as_ref()
++            .unwrap()
++            .choices
++            .iter()
++            .find(|(_, found)| *found == choice)
++            .map(|(columns, _)| columns.start + 1)
++            .expect("choice is on screen");
++        self.click(column, area.y)
++    }
++}
++
++const F9: &[u8] = b"\x1b[20~";
++
++fn focus(state: &mut ClientShellState, pane: &str) {
++    state.snapshot.as_mut().unwrap().focused_pane_id = Some(pane.into());
++}
++
++fn open_menu(state: &mut ClientShellState) {
++    let mut outcome = ClientShellInput::default();
++    state.record_binding(
++        crate::input::KeybindMatch::Action(crate::input::KeybindAction::Help),
++        &mut outcome,
++    );
++    assert!(state.overlay.is_some());
++}
++
++fn copied(outcome: &ClientShellInput) -> Option<String> {
++    outcome.actions.iter().find_map(|action| match action {
++        ClientShellAction::ClipboardWrite(bytes) => Some(String::from_utf8_lossy(bytes).into()),
++        _ => None,
++    })
++}
++
++#[test]
++fn text_is_held_when_another_pane_is_focused() {
++    let mut f = fixture("moved", "echo secret words");
++    let outcome = f.dictate(|state| focus(state, "pane_2"));
++    assert!(pasted(&outcome).is_empty());
++    assert_eq!(copied(&outcome), None, "nothing leaves without a choice");
++    assert!(f.is_held());
++    let (_, bar) = f.draw();
++    assert!(
++        bar.contains("secret words") && bar.contains("insert") && bar.contains("discard"),
++        "{bar:?}"
++    );
++
++    // Coming back does not insert on its own either.
++    focus(&mut f.state, "pane_1");
++    let mut tick = ClientShellInput::default();
++    f.state.tick_dictation(Instant::now(), &mut tick);
++    assert!(pasted(&tick).is_empty() && f.is_held());
++}
++
++#[test]
++fn text_is_inserted_when_focus_came_back_in_time() {
++    let mut f = fixture("back", "echo here");
++    let outcome = f.dictate(|state| {
++        focus(state, "pane_2");
++        focus(state, "pane_1");
++    });
++    assert_eq!(pasted(&outcome)[0].0, "pane_1");
++}
++
++#[test]
++fn a_restarted_server_does_not_receive_old_text() {
++    let mut f = fixture("boot", "echo old");
++    let outcome = f.dictate(|state| {
++        state.snapshot.as_mut().unwrap().boot_id = "boot-2".into();
++    });
++    assert!(pasted(&outcome).is_empty() && f.is_held());
++}
++
++#[test]
++fn a_popup_that_appeared_does_not_receive_the_text() {
++    let mut f = fixture("popup", "echo pane text");
++    let outcome = f.dictate(|state| state.popup_terminal_id = Some("popup-1".into()));
++    assert!(pasted(&outcome).is_empty() && f.is_held());
++    assert!(!outcome
++        .requests
++        .iter()
++        .any(|request| format!("{request:?}").contains("pane text")));
++}
++
++#[test]
++fn held_text_is_inserted_only_by_choice() {
++    let mut f = fixture("insert", "echo chosen");
++    f.dictate(|state| focus(state, "pane_2"));
++
++    // Ordinary typing still reaches the pane and decides nothing.
++    let typed = f.keys(b"i");
++    assert_eq!(pasted(&typed).len(), 1);
++    assert!(f.is_held());
++
++    assert!(pasted(&f.keys(F9)).is_empty());
++    let inserted = f.keys(b"i");
++    assert_eq!(
++        pasted(&inserted),
++        vec![(
++            "pane_2".to_owned(),
++            ClientPaneInputEvent::Paste("chosen ".to_owned())
++        )]
++    );
++    assert!(f.is_idle());
++}
++
++#[test]
++fn held_text_can_be_copied_or_discarded() {
++    let mut f = fixture("copy", "echo keep me");
++    f.dictate(|state| focus(state, "pane_2"));
++    f.keys(F9);
++    let outcome = f.keys(b"c");
++    assert!(pasted(&outcome).is_empty());
++    assert_eq!(copied(&outcome).as_deref(), Some("keep me"));
++
++    f.dictate(|state| focus(state, "pane_1"));
++    assert!(f.is_held());
++    f.keys(F9);
++    let outcome = f.keys(b"d");
++    assert!(f.is_idle());
++    assert!(pasted(&outcome).is_empty() && copied(&outcome).is_none());
++}
++
++#[test]
++fn held_text_choices_are_clickable() {
++    let mut f = fixture("clicks", "echo clicked");
++    f.dictate(|state| focus(state, "pane_2"));
++    let outcome = f.choose(Held::Insert);
++    assert_eq!(pasted(&outcome)[0].0, "pane_2");
++
++    f.dictate(|state| focus(state, "pane_1"));
++    assert_eq!(copied(&f.choose(Held::Copy)).as_deref(), Some("clicked"));
++
++    f.dictate(|state| focus(state, "pane_2"));
++    let outcome = f.choose(Held::Discard);
++    assert!(f.is_idle() && pasted(&outcome).is_empty() && copied(&outcome).is_none());
++}
++
++#[test]
++fn a_menu_keeps_the_bar_visible_and_the_text_held() {
++    let mut f = fixture("menu", "echo waiting");
++    let mut outcome = ClientShellInput::default();
++    f.draw();
++    f.state.toggle_dictation(&mut outcome);
++    f.await_audio();
++    open_menu(&mut f.state);
++    let (area, bar) = f.draw();
++    assert!(bar.contains('\u{f04db}'), "{bar:?}");
++
++    // stop it from over the menu
++    f.click(area.right() - 2, area.y);
++    assert!(pasted(&f.settle()).is_empty());
++    assert!(f.is_held());
++
++    let outcome = f.choose(Held::Insert);
++    assert!(pasted(&outcome).is_empty());
++    assert!(f.is_held(), "a menu cannot take text, so it stays");
++}
++
++#[test]
++fn the_dictation_key_stops_a_recording_over_a_menu() {
++    let mut f = fixture("menukey", "echo x");
++    f.draw();
++    f.keys(F9);
++    f.await_audio();
++    open_menu(&mut f.state);
++    f.keys(F9);
++    assert!(matches!(
++        f.state.dictation.as_ref().unwrap().phase,
++        Phase::Transcribing { .. }
++    ));
++}
++
++#[test]
++fn the_bar_is_drawn_while_the_endpoint_has_no_surface() {
++    let mut f = fixture("reconnect", "echo x");
++    f.draw();
++    f.keys(F9);
++    f.await_audio();
++    f.state.pane_surface = None;
++    let (area, bar) = f.draw();
++    assert!(bar.contains('\u{f04db}'), "{bar:?}");
++    assert_eq!((area.right(), area.bottom()), (COLS, ROWS));
++}
++
++#[test]
++fn recording_stops_when_the_bar_cannot_be_seen() {
++    let mut f = fixture("unseen", "echo x");
++    f.draw();
++    f.keys(F9);
++    f.await_audio();
++    let later = Instant::now() + UNSEEN_LIMIT + Duration::from_millis(100);
++    let mut outcome = ClientShellInput::default();
++    f.state.tick_dictation(later, &mut outcome);
++    assert!(matches!(
++        f.state.dictation.as_ref().unwrap().phase,
++        Phase::Transcribing { .. }
++    ));
++}
++
++#[test]
++fn held_text_expires() {
++    let mut f = fixture("expiry", "echo gone");
++    f.dictate(|state| focus(state, "pane_2"));
++    let mut outcome = ClientShellInput::default();
++    f.state
++        .tick_dictation(Instant::now() + HOLD_TIME, &mut outcome);
++    assert!(!f.is_held());
++    assert!(pasted(&outcome).is_empty() && copied(&outcome).is_none());
++}
+diff --git a/src/client/shell/input.rs b/src/client/shell/input.rs
+index ee92d59..282f74c 100644
+--- a/src/client/shell/input.rs
++++ b/src/client/shell/input.rs
+@@ -616,6 +616,9 @@ impl ClientShellState {
+         {
+             return None;
+         }
++        if self.dictation_key(key, outcome) {
++            return None;
++        }
+         if matches!(
+             self.overlay,
+             Some(
+@@ -642,6 +645,10 @@ impl ClientShellState {
+         if matches!(key.code, KeyCode::Modifier(_)) {
+             return None;
+         }
++        if key.code == KeyCode::Esc && self.cancel_dictation() {
++            outcome.repaint = true;
++            return None;
++        }
+         self.word_selection_gesture = None;
+         if self.mode != ClientShellMode::Copy
+             && self.copy_or_terminal_mode() != ClientShellMode::Copy
+@@ -672,6 +679,7 @@ impl ClientShellState {
+             ClientShellMode::Terminal => {
+                 if let Some(binding) =
+                     crate::input::resolve_direct_binding(&self.config.keybinds.keybinds, key)
++                        .filter(|binding| self.dictation_claims(binding))
+                 {
+                     self.record_binding(binding, outcome);
+                     return None;
+diff --git a/src/client/shell/mouse.rs b/src/client/shell/mouse.rs
+index 8e873d6..41075af 100644
+--- a/src/client/shell/mouse.rs
++++ b/src/client/shell/mouse.rs
+@@ -681,6 +681,9 @@ impl ClientShellState {
+     /// Hit-test order determines which overlapping control receives the event;
+     /// the sidebar toggle takes precedence over the agent scrollbar beneath it.
+     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
++        if self.handle_dictation_mouse(mouse, outcome) {
++            return;
++        }
+         self.update_link_hover(mouse, outcome);
+         let point = (mouse.column, mouse.row);
+         if self.mode == ClientShellMode::Navigate
+diff --git a/src/client/shell/state.rs b/src/client/shell/state.rs
+index 5a73292..06466d3 100644
+--- a/src/client/shell/state.rs
++++ b/src/client/shell/state.rs
+@@ -896,6 +896,7 @@ pub(crate) struct ClientShellState {
+     pub(super) last_composed_at: Option<std::time::Instant>,
+     pub(super) selection_repaint_deadline: Option<std::time::Instant>,
+     pub(super) hits: ShellHitMap,
++    pub(super) dictation: Option<super::dictation::Dictation>,
+     pub(super) endpoints: Vec<ClientShellEndpoint>,
+     pub(super) active_endpoint_id: ClientEndpointId,
+     pub(super) collapsed_endpoints: HashSet<ClientEndpointId>,
+@@ -1102,6 +1103,7 @@ impl ClientShellState {
+             pane_scroll_in_flight: HashMap::new(),
+             pane_scroll_queued: HashMap::new(),
+             pane_scroll_targets: HashMap::new(),
++            dictation: None,
+             copy_feedback: None,
+             copy_feedback_deadline: None,
+             host_mouse_pixels: None,
+@@ -1880,12 +1882,15 @@ impl ClientShellState {
+ 
+     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
+         let default = std::time::Duration::from_millis(100);
+-        self.selection_autoscroll_deadline
++        let selection = self
++            .selection_autoscroll_deadline
+             .into_iter()
+             .chain(self.selection_repaint_deadline)
+             .min()
+             .map(|deadline| deadline.saturating_duration_since(now).min(default))
+-            .unwrap_or(default)
++            .unwrap_or(default);
++        self.dictation_timer()
++            .map_or(selection, |voice| selection.min(voice))
+     }
+ 
+     pub(crate) fn invalidate_pane_surface(&mut self) {
+diff --git a/src/client/shell/surface_patch.rs b/src/client/shell/surface_patch.rs
+index 6c829ac..a897521 100644
+--- a/src/client/shell/surface_patch.rs
++++ b/src/client/shell/surface_patch.rs
+@@ -76,6 +76,8 @@ fn fast_path_blocker(
+         Some("client_surface_patch.fallback.link_hover")
+     } else if state.selection.is_some() {
+         Some("client_surface_patch.fallback.selection")
++    } else if state.dictation_blocks_patch(patch) {
++        Some("client_surface_patch.fallback.dictation")
+     } else if state.copy_mode.is_some() {
+         Some("client_surface_patch.fallback.copy_mode")
+     } else if state.selection_highlight_clear_deadline.is_some() {
+diff --git a/src/client/shell/tests/mod.rs b/src/client/shell/tests/mod.rs
+index 05bfc26..6135b36 100644
+--- a/src/client/shell/tests/mod.rs
++++ b/src/client/shell/tests/mod.rs
+@@ -88,7 +88,7 @@ fn worktree_list_result(open_workspace_id: Option<&str>) -> crate::api::schema::
+     }
+ }
+ 
+-fn surface() -> PaneSurfaceFrame {
++pub(super) fn surface() -> PaneSurfaceFrame {
+     let surface_buffer = Buffer::with_lines(["LIVE", "PANE"]);
+     PaneSurfaceFrame {
+         boot_id: "boot-1".into(),
+diff --git a/src/client/voice.rs b/src/client/voice.rs
+new file mode 100644
+index 0000000..e41f37c
+--- /dev/null
++++ b/src/client/voice.rs
+@@ -0,0 +1,536 @@
++//! Local speech-to-text for the client shell: microphone capture and recognition.
++//!
++//! Audio never leaves this machine. Capture is a system recorder writing raw PCM
++//! to a pipe. Recognition runs while you speak: each sentence goes to its own
++//! `parakeet-cli` at the pause after it, and the next engine is already loading,
++//! so only the last sentence is left to do on stop. No daemon.
++
++use std::collections::VecDeque;
++use std::io::{Read, Write};
++use std::path::PathBuf;
++use std::process::{Child, Command, Stdio};
++use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
++use std::sync::{Arc, Mutex, PoisonError};
++use std::time::{Duration, Instant};
++
++const RATE: usize = 16_000;
++/// Longer input makes the recogniser skip sentences, so it is split at pauses.
++const MAX_CHUNK: usize = 18 * RATE;
++const MIN_CHUNK: usize = 9 * RATE;
++/// 30 ms analysis frame.
++const FRAME: usize = RATE * 3 / 100;
++/// A quiet stretch this long separates two pieces of speech.
++const PAUSE: usize = RATE * 3 / 10;
++/// Silence kept around speech; more than this makes the recogniser drop sentences.
++const PADDING: usize = RATE * 12 / 100;
++const ENGINE_TIMEOUT: Duration = Duration::from_secs(120);
++
++#[derive(Clone, Debug)]
++pub(crate) struct VoiceSetup {
++    pub(crate) engine: PathBuf,
++    pub(crate) model: PathBuf,
++    pub(crate) engine_args: Vec<String>,
++    pub(crate) recorder: Vec<String>,
++    pub(crate) replacements: PathBuf,
++    /// The installer saw the terminal draw Nerd Font icons.
++    pub(crate) nerd_icons: bool,
++}
++
++impl VoiceSetup {
++    /// `None` when the engine or model is not installed; the UI then hides the mic.
++    pub(crate) fn detect() -> Option<Self> {
++        let dir = std::env::var_os("HERDR_VOICE_DIR")
++            .map(PathBuf::from)
++            .or_else(|| {
++                std::env::var_os("XDG_DATA_HOME")
++                    .map(PathBuf::from)
++                    .or_else(|| {
++                        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
++                    })
++                    .map(|data| data.join("herdr/voice"))
++            })?;
++        let engine = dir.join("parakeet-cli");
++        let model = dir.join("model.bin");
++        if !engine.exists() || !model.exists() {
++            return None;
++        }
++        let engine_args = std::fs::read_to_string(dir.join("engine-args"))
++            .map(|text| text.split_whitespace().map(str::to_owned).collect())
++            .unwrap_or_default();
++        let recorder = match std::env::var("HERDR_VOICE_RECORD") {
++            Ok(command) => command.split_whitespace().map(str::to_owned).collect(),
++            Err(_) => crate::platform::voice_capture_commands()
++                .iter()
++                .find(|command| on_path(command[0]))
++                .map(|command| command.iter().map(|&part| part.to_owned()).collect())
++                .unwrap_or_default(),
++        };
++        let nerd_icons = std::env::var("HERDR_VOICE_ICONS")
++            .or_else(|_| std::fs::read_to_string(dir.join("icons")))
++            .is_ok_and(|icons| icons.trim() == "nerd");
++        Some(Self {
++            nerd_icons,
++            engine,
++            model,
++            engine_args,
++            recorder,
++            replacements: crate::config::config_dir().join("voice-replacements.txt"),
++        })
++    }
++}
++
++fn on_path(program: &str) -> bool {
++    std::env::var_os("PATH")
++        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub(crate) struct Recording {
++    child: Child,
++    reader: Option<std::thread::JoinHandle<()>>,
++    samples: Arc<Mutex<Vec<i16>>>,
++    /// Tells the encoder the audio is complete. Dropping it cancels.
++    finished: Sender<()>,
++    result: Option<Receiver<Result<String, String>>>,
++}
++
++impl Recording {
++    pub(crate) fn start(setup: &VoiceSetup) -> Result<Self, String> {
++        let (program, args) = setup
++            .recorder
++            .split_first()
++            .ok_or("no recorder: install libpulse or alsa-utils")?;
++        let mut child = Command::new(program)
++            .args(args)
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .spawn()
++            .map_err(|err| format!("{program}: {err}"))?;
++        let samples = Arc::new(Mutex::new(Vec::new()));
++        let sink = Arc::clone(&samples);
++        let mut stdout = child.stdout.take().ok_or("recorder has no output")?;
++        let reader = std::thread::spawn(move || {
++            let mut buffer = [0_u8; 4096];
++            let mut odd = None;
++            while let Ok(read @ 1..) = stdout.read(&mut buffer) {
++                let mut sink = lock(&sink);
++                for &byte in &buffer[..read] {
++                    match odd.take() {
++                        Some(low) => sink.push(i16::from_le_bytes([low, byte])),
++                        None => odd = Some(byte),
++                    }
++                }
++            }
++        });
++        let (finished, stopped) = mpsc::channel();
++        let (sender, result) = mpsc::channel();
++        let (setup, heard) = (setup.clone(), Arc::clone(&samples));
++        std::thread::spawn(move || {
++            if let Some(text) = encode(&setup, &heard, &stopped) {
++                let _ = sender.send(text); // the receiver is gone after a cancel
++            }
++        });
++        Ok(Self {
++            child,
++            reader: Some(reader),
++            samples,
++            finished,
++            result: Some(result),
++        })
++    }
++
++    /// Loudness of the last 100 ms, `0.0..=1.0`, for the waveform.
++    pub(crate) fn level(&self) -> f32 {
++        let samples = lock(&self.samples);
++        let tail = &samples[samples.len().saturating_sub(RATE / 10)..];
++        if tail.is_empty() {
++            return 0.0;
++        }
++        let power = tail.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / tail.len() as f64;
++        (((power.sqrt() + 1.0).log10() - 2.0) / 2.0).clamp(0.0, 1.0) as f32
++    }
++
++    pub(crate) fn exited(&mut self) -> bool {
++        !matches!(self.child.try_wait(), Ok(None))
++    }
++
++    fn finish(mut self) {
++        std::thread::sleep(Duration::from_millis(150)); // keep the last syllable
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++        if let Some(reader) = self.reader.take() {
++            let _ = reader.join();
++        }
++        let _ = self.finished.send(());
++    }
++}
++
++impl Drop for Recording {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++    }
++}
++
++/// Stops the recording; the text arrives once the last sentence is recognised.
++pub(crate) fn transcribe_in_background(
++    mut recording: Recording,
++) -> Receiver<Result<String, String>> {
++    let result = recording.result.take();
++    std::thread::spawn(move || recording.finish());
++    // `result` is only empty if a recording were finished twice.
++    result.unwrap_or_else(|| mpsc::channel().1)
++}
++
++/// One `parakeet-cli` that has been told to read its audio from stdin. It loads
++/// the model right away and then waits.
++struct Engine {
++    child: Child,
++    output: Option<std::thread::JoinHandle<std::io::Result<String>>>,
++}
++
++impl Engine {
++    fn spawn(setup: &VoiceSetup) -> Result<Self, String> {
++        let mut child = Command::new(&setup.engine)
++            .arg("-m")
++            .arg(&setup.model)
++            .args(&setup.engine_args)
++            .args(["-np", "-f", "-"])
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .spawn()
++            .map_err(|err| format!("speech engine: {err}"))?;
++        let mut stdout = child.stdout.take().ok_or("speech engine has no output")?;
++        let output = std::thread::spawn(move || {
++            let mut text = String::new();
++            stdout.read_to_string(&mut text).map(|_| text)
++        });
++        Ok(Self {
++            child,
++            output: Some(output),
++        })
++    }
++
++    fn feed(&mut self, samples: &[i16]) {
++        let Some(mut stdin) = self.child.stdin.take() else {
++            return;
++        };
++        let audio = wav(samples);
++        // The pipe is smaller than the audio, so writing waits for the engine.
++        // A failed write shows up as the engine's exit status.
++        std::thread::spawn(move || stdin.write_all(&audio));
++    }
++
++    fn text(mut self) -> Result<String, String> {
++        let deadline = Instant::now() + ENGINE_TIMEOUT;
++        loop {
++            match self.child.try_wait().map_err(|err| err.to_string())? {
++                Some(status) if status.success() => break,
++                Some(status) => return Err(format!("speech engine failed ({status})")),
++                None if Instant::now() >= deadline => return Err("speech engine timed out".into()),
++                None => std::thread::sleep(Duration::from_millis(5)),
++            }
++        }
++        self.output
++            .take()
++            .ok_or("speech engine has no output")?
++            .join()
++            .map_err(|_| "speech engine reader failed".to_owned())?
++            .map_err(|err| err.to_string())
++    }
++}
++
++impl Drop for Engine {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++    }
++}
++
++/// Recognises a recording as it grows. `None` when it was cancelled.
++fn encode(
++    setup: &VoiceSetup,
++    samples: &Mutex<Vec<i16>>,
++    stopped: &Receiver<()>,
++) -> Option<Result<String, String>> {
++    let mut standby = Some(Engine::spawn(setup));
++    let mut busy = Vec::new();
++    let mut done = 0;
++    let mut hand_over = |piece: &[i16], standby: &mut Option<Result<Engine, String>>| {
++        let engine = standby.take().unwrap_or_else(|| Engine::spawn(setup));
++        busy.push(engine.map(|mut engine| {
++            engine.feed(piece);
++            engine
++        }));
++    };
++    loop {
++        let last = match stopped.recv_timeout(Duration::from_millis(100)) {
++            Ok(()) => true,
++            Err(RecvTimeoutError::Timeout) => false,
++            Err(RecvTimeoutError::Disconnected) => return None,
++        };
++        let stop_time = Instant::now();
++        let heard = lock(samples).clone();
++        while let Some(end) = next_piece(&heard, done, last) {
++            hand_over(&heard[end.0..end.1], &mut standby);
++            done = end.1;
++            if !last {
++                standby = Some(Engine::spawn(setup));
++            }
++        }
++        if last {
++            drop(standby);
++            let pieces = busy.len();
++            let result = collect(setup, busy);
++            tracing::info!(
++                audio_seconds = heard.len() as f32 / RATE as f32,
++                pieces,
++                elapsed_ms = stop_time.elapsed().as_millis() as u64,
++                ok = result.is_ok(),
++                "voice dictation transcribed"
++            );
++            return Some(result);
++        }
++    }
++}
++
++/// The next stretch of speech after `done` that is ready to be recognised. While
++/// still recording, that is one that a pause has closed or that grew too long.
++fn next_piece(samples: &[i16], done: usize, last: bool) -> Option<(usize, usize)> {
++    let pieces = speech_pieces(samples, done);
++    let &(start, end) = pieces.first()?;
++    if end - start > MAX_CHUNK {
++        let chunk = split_at_pauses(&samples[start..end]).first()?.len();
++        return Some((start, start + chunk));
++    }
++    let quiet = samples.len() - end;
++    // A short piece may still merge with a word that follows within a second.
++    let closed = pieces.len() > 1 || quiet >= RATE || (quiet >= RATE / 2 && end - start >= RATE);
++    (last || closed).then_some((start, end))
++}
++
++fn collect(setup: &VoiceSetup, busy: Vec<Result<Engine, String>>) -> Result<String, String> {
++    if busy.is_empty() {
++        return Err("Heard nothing - check the microphone".into());
++    }
++    let mut output = String::new();
++    for engine in busy {
++        output.push_str(&engine?.text()?);
++        output.push('\n');
++    }
++    let text = clean(&output);
++    if text.is_empty() {
++        return Err("No speech recognised".into());
++    }
++    let rules = std::fs::read_to_string(&setup.replacements).unwrap_or_default();
++    Ok(apply_replacements(text, &rules))
++}
++
++/// The spoken parts of a recording, without the silence around them.
++///
++/// The recogniser silently skips sentences (typically a change of language) when
++/// audio carries extra silence, so each stretch of speech is passed separately.
++fn speech_pieces(samples: &[i16], from: usize) -> Vec<(usize, usize)> {
++    let loudness: Vec<f64> = samples
++        .chunks_exact(FRAME)
++        .map(|frame| {
++            let power: f64 = frame.iter().map(|&s| f64::from(s).powi(2)).sum();
++            (power / FRAME as f64).sqrt()
++        })
++        .collect();
++    let mut sorted = loudness.clone();
++    sorted.sort_by(f64::total_cmp);
++    let loud = sorted.get(sorted.len() * 95 / 100).copied().unwrap_or(0.0);
++    let threshold = (loud * 0.06).max(100.0);
++
++    let mut spoken: Vec<(usize, usize)> = Vec::new();
++    let heard = loudness.iter().enumerate().skip(from.div_ceil(FRAME));
++    for (index, _) in heard.filter(|(_, &l)| l > threshold) {
++        let (start, end) = (index * FRAME, (index + 1) * FRAME);
++        match spoken.last_mut() {
++            Some(last) if start - last.1 < PAUSE => last.1 = end,
++            _ => spoken.push((start, end)),
++        }
++    }
++
++    let mut pieces: Vec<(usize, usize)> = Vec::new();
++    for (start, end) in spoken {
++        let start = start.saturating_sub(PADDING).max(from);
++        let end = (end + PADDING).min(samples.len());
++        match pieces.last_mut() {
++            // A lone word has too little context to be recognised on its own.
++            Some(last) if last.1 - last.0 < RATE && start.saturating_sub(last.1) < RATE => {
++                last.1 = end;
++            }
++            _ => pieces.push((start, end)),
++        }
++    }
++    pieces
++}
++
++/// Cuts long audio at the quietest 200 ms between 9 and 18 seconds.
++fn split_at_pauses(mut samples: &[i16]) -> Vec<&[i16]> {
++    let window = RATE / 5;
++    let mut chunks = Vec::new();
++    while samples.len() > MAX_CHUNK {
++        let cut = (MIN_CHUNK..=MAX_CHUNK - window)
++            .step_by(RATE / 20)
++            .min_by_key(|&start| {
++                samples[start..start + window]
++                    .iter()
++                    .map(|s| u64::from(s.unsigned_abs()))
++                    .sum::<u64>()
++            })
++            .map_or(MAX_CHUNK, |start| start + window / 2);
++        let (head, tail) = samples.split_at(cut);
++        chunks.push(head);
++        samples = tail;
++    }
++    chunks.push(samples);
++    chunks
++}
++
++fn wav(samples: &[i16]) -> Vec<u8> {
++    let data = (samples.len() * 2) as u32;
++    let mut out = Vec::with_capacity(44 + samples.len() * 2);
++    out.extend_from_slice(b"RIFF");
++    out.extend_from_slice(&(36 + data).to_le_bytes());
++    out.extend_from_slice(b"WAVEfmt ");
++    out.extend_from_slice(&16_u32.to_le_bytes());
++    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
++    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
++    out.extend_from_slice(&(RATE as u32).to_le_bytes());
++    out.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
++    out.extend_from_slice(&2_u16.to_le_bytes());
++    out.extend_from_slice(&16_u16.to_le_bytes());
++    out.extend_from_slice(b"data");
++    out.extend_from_slice(&data.to_le_bytes());
++    for sample in samples {
++        out.extend_from_slice(&sample.to_le_bytes());
++    }
++    out
++}
++
++/// One line without control characters: a newline could submit the prompt and
++/// escape bytes would act as key presses.
++fn clean(text: &str) -> String {
++    let mut words = VecDeque::new();
++    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
++        if !word.is_empty() {
++            words.push_back(word);
++        }
++    }
++    Vec::from(words).join(" ")
++}
++
++/// Applies `heard = wanted` lines, ignoring ASCII case, on whole words only.
++fn apply_replacements(mut text: String, rules: &str) -> String {
++    for (heard, wanted) in rules
++        .lines()
++        .filter(|line| !line.trim_start().starts_with('#'))
++        .filter_map(|line| line.split_once('='))
++        .map(|(heard, wanted)| (heard.trim().to_ascii_lowercase(), clean(wanted)))
++        .filter(|(heard, _)| !heard.is_empty())
++    {
++        let lower = text.to_ascii_lowercase();
++        let mut out = String::with_capacity(text.len());
++        let mut copied = 0;
++        for (start, found) in lower.match_indices(&heard) {
++            let end = start + found.len();
++            let bounded = !text[..start].ends_with(char::is_alphanumeric)
++                && !text[end..].starts_with(char::is_alphanumeric);
++            if bounded {
++                out.push_str(&text[copied..start]);
++                out.push_str(&wanted);
++                copied = end;
++            }
++        }
++        out.push_str(&text[copied..]);
++        text = out;
++    }
++    text
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn output_becomes_one_safe_line() {
++        assert_eq!(
++            clean(" Hallo\n\x1b[31mWelt \r\n after  that\n"),
++            "Hallo [31mWelt after that"
++        );
++    }
++
++    #[test]
++    fn replacements_match_whole_words_without_case() {
++        let rules = "# comment\ncloud code = Claude Code\nher = x\n";
++        assert_eq!(
++            apply_replacements("Open cloud Code, there herder".into(), rules),
++            "Open Claude Code, there herder"
++        );
++    }
++
++    #[test]
++    fn long_audio_is_cut_at_the_pause() {
++        let mut samples = vec![8000_i16; 30 * RATE];
++        samples[12 * RATE..13 * RATE].fill(0);
++        let chunks = split_at_pauses(&samples);
++        assert_eq!(chunks.len(), 2);
++        assert!((12 * RATE..=13 * RATE).contains(&chunks[0].len()));
++        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), samples.len());
++    }
++
++    #[test]
++    fn silence_is_trimmed_and_pauses_separate_speech() {
++        let mut samples = vec![0_i16; 10 * RATE];
++        samples[2 * RATE..4 * RATE].fill(5000);
++        samples[6 * RATE..7 * RATE].fill(5000);
++        let pieces = speech_pieces(&samples, 0);
++        assert_eq!(pieces.len(), 2);
++        assert!(pieces[0].1 - pieces[0].0 < 2 * RATE + 3 * PADDING);
++        assert!(pieces[1].1 - pieces[1].0 < RATE + 3 * PADDING);
++    }
++
++    #[test]
++    fn silence_has_no_speech() {
++        assert!(speech_pieces(&vec![20_i16; 3 * RATE], 0).is_empty());
++        assert!(speech_pieces(&[], 0).is_empty());
++    }
++
++    #[test]
++    fn a_sentence_is_recognised_at_the_pause_after_it() {
++        let mut samples = vec![0_i16; 3 * RATE];
++        samples[..2 * RATE].fill(5000);
++        // still talking: nothing is ready
++        assert_eq!(next_piece(&samples[..2 * RATE], 0, false), None);
++        let (start, end) = next_piece(&samples, 0, false).expect("closed by the pause");
++        assert!(start == 0 && end < 2 * RATE + 2 * PADDING);
++        assert_eq!(
++            next_piece(&samples, end, true),
++            None,
++            "nothing left at stop"
++        );
++    }
++
++    #[test]
++    fn the_unfinished_sentence_is_recognised_on_stop() {
++        let samples = vec![5000_i16; RATE / 2];
++        assert_eq!(next_piece(&samples, 0, false), None);
++        assert_eq!(next_piece(&samples, 0, true), Some((0, samples.len())));
++    }
++
++    #[test]
++    fn every_chunk_stays_within_the_limit() {
++        let samples = vec![1000_i16; 95 * RATE];
++        assert!(split_at_pauses(&samples)
++            .iter()
++            .all(|chunk| chunk.len() <= MAX_CHUNK));
++    }
++}
+diff --git a/src/config/keybinds.rs b/src/config/keybinds.rs
+index 276764a..9fd06f2 100644
+--- a/src/config/keybinds.rs
++++ b/src/config/keybinds.rs
+@@ -403,6 +403,7 @@ pub struct Keybinds {
+     pub resize_pane_up: ActionKeybinds,
+     pub resize_pane_right: ActionKeybinds,
+     pub toggle_sidebar: ActionKeybinds,
++    pub voice_dictation: ActionKeybinds,
+     pub custom_commands: Vec<CustomCommandKeybind>,
+ }
+ 
+@@ -586,6 +587,7 @@ impl Config {
+             resize_pane_up: empty_action!(),
+             resize_pane_right: empty_action!(),
+             toggle_sidebar: empty_action!(),
++            voice_dictation: empty_action!(),
+             custom_commands: Vec::new(),
+         };
+ 
+@@ -734,6 +736,7 @@ impl Config {
+             apply_action!(keybinds.resize_pane_up, resize_pane_up, source);
+             apply_action!(keybinds.resize_pane_right, resize_pane_right, source);
+             apply_action!(keybinds.toggle_sidebar, toggle_sidebar, source);
++            apply_action!(keybinds.voice_dictation, voice_dictation, source);
+ 
+             if source == field_source!(indexed) {
+                 append_legacy_indexed_bindings(
+diff --git a/src/config/model.rs b/src/config/model.rs
+index 29802fd..f206343 100644
+--- a/src/config/model.rs
++++ b/src/config/model.rs
+@@ -455,6 +455,7 @@ pub struct KeysConfig {
+     pub resize_pane_right: BindingConfig,
+     /// Toggle sidebar collapse. Default: "prefix+b"
+     pub toggle_sidebar: BindingConfig,
++    pub voice_dictation: BindingConfig,
+     /// Optional indexed shortcuts expanded over number keys 1-9.
+     pub indexed: IndexedKeysConfig,
+     /// Prefix-mode custom command bindings.
+@@ -591,6 +592,7 @@ pub(crate) struct KeysConfigOverlay {
+     resize_pane_right: Option<BindingConfig>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     toggle_sidebar: Option<BindingConfig>,
++    voice_dictation: Option<BindingConfig>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     indexed: Option<IndexedKeysConfig>,
+     #[serde(skip_serializing)]
+@@ -703,6 +705,7 @@ impl<'de> Deserialize<'de> for KeysConfig {
+         apply_field!(resize_pane_up);
+         apply_field!(resize_pane_right);
+         apply_field!(toggle_sidebar);
++        apply_field!(voice_dictation);
+         apply_field!(indexed);
+         apply_field!(command);
+ 
+@@ -808,6 +811,7 @@ impl KeysConfig {
+         copy_effective_action_field!(resize_pane_up, keybinds.resize_pane_up);
+         copy_effective_action_field!(resize_pane_right, keybinds.resize_pane_right);
+         copy_effective_action_field!(toggle_sidebar, keybinds.toggle_sidebar);
++        copy_effective_action_field!(voice_dictation, keybinds.voice_dictation);
+         copy_user_field!(indexed);
+ 
+         profile
+@@ -1180,6 +1184,7 @@ impl Default for KeysConfig {
+             resize_pane_up: BindingConfig::empty(),
+             resize_pane_right: BindingConfig::empty(),
+             toggle_sidebar: BindingConfig::one("prefix+b"),
++            voice_dictation: BindingConfig::Many(vec!["prefix+m".into(), "f9".into()]),
+             indexed: IndexedKeysConfig::default(),
+             command: Vec::new(),
+             user_fields: BTreeSet::new(),
+diff --git a/src/input/keybind_help.rs b/src/input/keybind_help.rs
+index 8007948..e7a0324 100644
+--- a/src/input/keybind_help.rs
++++ b/src/input/keybind_help.rs
+@@ -189,6 +189,7 @@ pub(crate) fn keybind_help_groups(
+                     "resize pane right",
+                 ),
+                 entry(binding_label(&keybinds.toggle_sidebar), "toggle sidebar"),
++                entry(binding_label(&keybinds.voice_dictation), "voice dictation"),
+                 entry(binding_label(&keybinds.focus_pane_left), "focus pane left"),
+                 entry(binding_label(&keybinds.focus_pane_down), "focus pane down"),
+                 entry(binding_label(&keybinds.focus_pane_up), "focus pane up"),
+diff --git a/src/input/keybindings.rs b/src/input/keybindings.rs
+index 9ffce2e..cf7f6c3 100644
+--- a/src/input/keybindings.rs
++++ b/src/input/keybindings.rs
+@@ -61,6 +61,7 @@ pub(crate) enum KeybindAction {
+     ResizePaneUp,
+     ResizePaneRight,
+     ToggleSidebar,
++    VoiceDictation,
+     CyclePaneNext,
+     CyclePanePrevious,
+     LastPane,
+@@ -147,6 +148,7 @@ pub(crate) fn resolve_non_indexed_action(
+         (&keybinds.resize_pane_up, KeybindAction::ResizePaneUp),
+         (&keybinds.resize_pane_right, KeybindAction::ResizePaneRight),
+         (&keybinds.toggle_sidebar, KeybindAction::ToggleSidebar),
++        (&keybinds.voice_dictation, KeybindAction::VoiceDictation),
+         (&keybinds.reload_config, KeybindAction::ReloadConfig),
+         (
+             &keybinds.open_notification_target,
+diff --git a/src/main.rs b/src/main.rs
+index f97e7e2..0aa1b95 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -192,6 +192,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
+ # resize_pane_up = ""     # optional, e.g. "ctrl+shift+alt+up"
+ # resize_pane_right = ""  # optional, e.g. "ctrl+shift+alt+right"
+ # toggle_sidebar = "prefix+b"
++# voice_dictation = ["prefix+m", "f9"]  # local speech-to-text into the active pane; Esc cancels
+ 
+ # Navigate-mode movement. These local shortcuts win while navigate mode is open.
+ # They are independent from focus_pane_*. Do not include prefix+, esc, enter, tab, or 1..9 here.
+diff --git a/src/platform/fallback.rs b/src/platform/fallback.rs
+index 2dc7772..a368263 100644
+--- a/src/platform/fallback.rs
++++ b/src/platform/fallback.rs
+@@ -277,3 +277,8 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
+ pub fn show_desktop_notification(_title: &str, _body: Option<&str>) -> std::io::Result<bool> {
+     Ok(false)
+ }
++
++/// Recorder commands for voice dictation, in order of preference.
++pub(crate) fn voice_capture_commands() -> &'static [&'static [&'static str]] {
++    &[]
++}
+diff --git a/src/platform/linux.rs b/src/platform/linux.rs
+index ea9b13d..12f13d6 100644
+--- a/src/platform/linux.rs
++++ b/src/platform/linux.rs
+@@ -1234,6 +1234,25 @@ fn process_session_id(pid: u32) -> Option<i32> {
+     fields.get(3)?.parse().ok()
+ }
+ 
++/// Recorder commands for voice dictation, in order of preference.
++pub(crate) fn voice_capture_commands() -> &'static [&'static [&'static str]] {
++    // Raw 16 kHz mono PCM on stdout from the default source, with small buffers.
++    &[
++        &[
++            "parecord",
++            "--raw",
++            "--format=s16le",
++            "--rate=16000",
++            "--channels=1",
++            "--latency-msec=30",
++            "--client-name=herdr",
++        ],
++        &[
++            "arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1",
++        ],
++    ]
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index 484ed1c..5ea06dc 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -1201,6 +1201,26 @@ pub fn process_exists(pid: u32) -> bool {
+     }
+ }
+ 
++/// Recorder commands for voice dictation, in order of preference.
++pub(crate) fn voice_capture_commands() -> &'static [&'static [&'static str]] {
++    &[&[
++        "ffmpeg",
++        "-loglevel",
++        "quiet",
++        "-f",
++        "avfoundation",
++        "-i",
++        ":default",
++        "-ar",
++        "16000",
++        "-ac",
++        "1",
++        "-f",
++        "s16le",
++        "-",
++    ]]
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 16b2f99..e43b8dc 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -3329,6 +3329,11 @@ impl Drop for InputSourceRestore {
+     }
+ }
+ 
++/// Recorder commands for voice dictation, in order of preference.
++pub(crate) fn voice_capture_commands() -> &'static [&'static [&'static str]] {
++    &[]
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::{
+diff --git a/src/update.rs b/src/update.rs
+index 854bacd..119ae57 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -2107,6 +2107,13 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
+ 
+ /// Manual self-update command (`herdr update`).
+ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
++    // An upstream binary would silently remove the voice dictation this build adds.
++    if option_env!("HERDR_ALLOW_SELF_UPDATE").is_none() && !cfg!(test) {
++        return Err(
++            "self-update is disabled in this voice-dictation build; re-run its installer to update"
++                .into(),
++        );
++    }
+     let channel = UpdateChannel::configured();
+ 
+     if is_homebrew_managed_install() {

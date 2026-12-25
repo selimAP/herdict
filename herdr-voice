@@ -1,0 +1,634 @@
+#!/usr/bin/env bash
+# Herdict: installs, updates and rolls back Herdr with voice dictation.
+#
+#   herdr-voice install [FINGERPRINT]  build and switch to the pinned Herdr release
+#   herdr-voice check                  is there a newer Herdr release?
+#   herdr-voice update                 build, test and switch to the newest release
+#   herdr-voice rollback [ID]          switch back to the previous (or a given) build
+#   herdr-voice rollback --original    switch back to the Herdr from before voice
+#   herdr-voice status | list
+#   herdr-voice notify on|off          daily notification about new releases
+#   herdr-voice remote [HOST|off]      also report that machine's Herdr version
+#   herdr-voice uninstall
+#
+# Nothing here ever stops a running Herdr server or session.
+set -Eeuo pipefail
+umask 077
+# never stop without saying where
+trap 'echo "herdr-voice: stopped at line $LINENO; nothing was switched" >&2' ERR
+
+SELF="$(readlink -f "$0")"
+HERE="$(dirname "$SELF")"
+BIN="$HOME/.local/bin/herdr"
+CMD="$HOME/.local/bin/herdr-voice"
+ROOT="$HOME/.local/lib/herdr-voice"
+RELEASES="$ROOT/releases"
+BUNDLE="$ROOT/bundle"
+HISTORY="$ROOT/history"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-voice"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/herdr/voice"
+WORK="${XDG_CACHE_HOME:-$HOME/.cache}/herdr-voice-build"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+CONFIG="$CONFIG_HOME/herdr"
+UNITS="$CONFIG_HOME/systemd/user"
+HERDR_REPO="${HERDR_VOICE_REPO:-https://github.com/herdrdev/herdr.git}"
+RELEASE_API="${HERDR_VOICE_RELEASE_API:-https://api.github.com/repos/herdrdev/herdr/releases/latest}"
+WHISPER_REPO=https://github.com/ggml-org/whisper.cpp.git
+BUNDLE_FILES="herdr-voice herdr-voice.patch pins"
+KEEP=3
+
+say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+die() { echo "herdr-voice: $*" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+field() { [ ! -f "$1" ] || sed -n "s/^$2=//p" "$1" | head -n1; }
+
+lock() {
+    mkdir -p "$STATE"
+    exec 9>"$STATE/lock"
+    flock -n 9 || die "another herdr-voice is running"
+}
+
+# ---- trust -----------------------------------------------------------------
+
+# The fingerprint is the checksum of SHA256SUMS, which lists every other file.
+# The accepted one is stored apart from the files it vouches for.
+verify_bundle() {  # directory [fingerprint]
+    local dir=$1 given=${2:-} actual trusted listed
+    [ -f "$dir/SHA256SUMS" ] || die "$dir has no SHA256SUMS"
+    listed=$(awk '{print $2}' "$dir/SHA256SUMS" | sort | tr '\n' ' ')
+    [ "$listed" = "$(printf '%s\n' $BUNDLE_FILES | sort | tr '\n' ' ')" ] ||
+        die "SHA256SUMS must list exactly: $BUNDLE_FILES"
+    (cd "$dir" && sha256sum -c --strict --quiet SHA256SUMS) || die "a file does not match its checksum"
+    actual=$(sha "$dir/SHA256SUMS")
+    trusted=$(cat "$STATE/trusted" 2>/dev/null || true)
+    if [ -z "$given" ] && [ "$actual" != "$trusted" ] && [ -t 0 ]; then
+        echo "These files are not yet trusted. Enter the fingerprint you were given separately"
+        read -rp "(from the project's release notes, not from a file in this folder): " given
+    fi
+    if [ -n "$given" ]; then
+        [ "$given" = "$actual" ] || die "fingerprint mismatch: these are not the files you expect"
+        mkdir -p "$STATE"
+        echo "$actual" > "$STATE/trusted"
+    else
+        [ "$actual" = "$trusted" ] || die "untrusted files (run: herdr-voice install FINGERPRINT)"
+    fi
+}
+
+load_pins() {  # directory, already verified
+    # shellcheck disable=SC1091
+    . "$1/pins"
+    ARCH=$(uname -m)
+    case "$ARCH" in
+        x86_64) ZIG_SHA=$ZIG_SHA_x86_64 RUSTUP_SHA=$RUSTUP_SHA_x86_64 NEXTEST_SHA=$NEXTEST_SHA_x86_64 ;;
+        aarch64) ZIG_SHA=$ZIG_SHA_aarch64 RUSTUP_SHA=$RUSTUP_SHA_aarch64 NEXTEST_SHA=$NEXTEST_SHA_aarch64 ;;
+        *) die "unsupported CPU: $ARCH" ;;
+    esac
+}
+
+fetch() {  # url destination sha256
+    [ -f "$2" ] && [ "$(sha "$2")" = "$3" ] && return
+    curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$2.part" "$1"
+    [ "$(sha "$2.part")" = "$3" ] || { rm -f "$2.part"; die "checksum mismatch for $1"; }
+    mv "$2.part" "$2"
+}
+
+# A commit id names its content, so fetching by id cannot deliver something else.
+fetch_commit() {  # repo commit directory
+    rm -rf "$3"
+    git init -q "$3"
+    git -C "$3" fetch -q --depth 1 "$1" "$2"
+    git -C "$3" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    [ "$(git -C "$3" rev-parse HEAD)" = "$2" ] || die "fetched the wrong commit from $1"
+}
+
+# ---- releases --------------------------------------------------------------
+
+latest_tag() {
+    local tag body
+    body=$(curl -fsSL "$RELEASE_API") || die "cannot reach the release service"
+    tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' <<<"$body" | head -n1)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "cannot read the latest release"
+    echo "$tag"
+}
+
+tag_commit() {  # tag
+    local refs commit
+    refs=$(git ls-remote "$HERDR_REPO" "refs/tags/$1" "refs/tags/$1^{}")
+    commit=$(awk '/\^\{\}$/ {print $1}' <<<"$refs")
+    [ -n "$commit" ] || commit=$(awk 'NR==1 {print $1}' <<<"$refs")
+    [ -n "$commit" ] || die "release $1 has no tag"
+    echo "$commit"
+}
+
+# The pinned release must have its pinned commit. A newer one is accepted on
+# first sight only with your confirmation, and may never move afterwards.
+accept_commit() {  # tag commit
+    local known
+    if [ "$1" = "$HERDR_TAG" ]; then known=$HERDR_COMMIT
+    elif [ -f "$STATE/commits" ]; then known=$(awk -v t="$1" '$1==t {print $2}' "$STATE/commits" | tail -n1)
+    else known=; fi
+    if [ -n "$known" ]; then
+        [ "$known" = "$2" ] || die "tag $1 moved from $known to $2; not building it"
+        return
+    fi
+    echo "New release $1 is commit $2."
+    echo "Compare it with https://github.com/herdrdev/herdr/releases/tag/$1"
+    if [ -n "${ACCEPT_COMMIT:-}" ]; then
+        [ "$ACCEPT_COMMIT" = "$2" ] || die "that is not the commit you accepted"
+    else
+        [ -t 0 ] || die "confirm with: herdr-voice update --accept-commit $2"
+        local answer
+        read -rp "Build this commit? [y/N] " answer
+        [[ $answer = [yYjJ]* ]] || die "nothing changed"
+    fi
+    mkdir -p "$STATE"
+    echo "$1 $2" >> "$STATE/commits"
+}
+
+# ---- build tools -----------------------------------------------------------
+
+packages() {
+    local need=(base-devel git cmake curl xz libpulse ttf-nerd-fonts-symbols-mono) missing=() p
+    compgen -G '/dev/dri/renderD*' >/dev/null && need+=(shaderc vulkan-headers vulkan-icd-loader spirv-headers)
+    command -v pacman >/dev/null || return 0
+    for p in "${need[@]}"; do
+        pacman -Qq "$p" >/dev/null 2>&1 || pacman -Qqg "$p" >/dev/null 2>&1 || missing+=("$p")
+    done
+    [ ${#missing[@]} -eq 0 ] || sudo pacman -S --needed "${missing[@]}"
+}
+
+tools() {
+    say "Build tools (private to $WORK; system toolchains are not touched)"
+    mkdir -p "$WORK/dl" "$WORK/bin"
+    export RUSTUP_HOME="$WORK/rustup" CARGO_HOME="$WORK/cargo"
+    export PATH="$WORK/cargo/bin:$PATH"
+    if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+        fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$ARCH-unknown-linux-gnu/rustup-init" \
+            "$WORK/dl/rustup-init" "$RUSTUP_SHA"
+        chmod +x "$WORK/dl/rustup-init"
+        RUSTUP_INIT_SKIP_PATH_CHECK=yes "$WORK/dl/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain none
+    fi
+    if [ "$(cat "$WORK/zig/version" 2>/dev/null)" != "$ZIG_VERSION" ]; then
+        fetch "https://ziglang.org/download/$ZIG_VERSION/zig-$ARCH-linux-$ZIG_VERSION.tar.xz" \
+            "$WORK/dl/zig.tar.xz" "$ZIG_SHA"
+        rm -rf "$WORK/zig" && mkdir -p "$WORK/zig"
+        tar -xJf "$WORK/dl/zig.tar.xz" -C "$WORK/zig" --strip-components=1
+        echo "$ZIG_VERSION" > "$WORK/zig/version"
+    fi
+    fetch "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-$ARCH-unknown-linux-gnu.tar.gz" \
+        "$WORK/dl/nextest.tar.gz" "$NEXTEST_SHA"
+    tar -xzf "$WORK/dl/nextest.tar.gz" -C "$WORK/bin"
+}
+
+# ---- build and test --------------------------------------------------------
+
+# A scratch home and no HERDR_* variables, so that neither the tests nor the
+# trial server can reach your configuration or your running sessions.
+isolated() {
+    env -i HOME="$SANDBOX" XDG_CONFIG_HOME="$SANDBOX/c" XDG_STATE_HOME="$SANDBOX/s" \
+        XDG_DATA_HOME="$SANDBOX/d" XDG_RUNTIME_DIR="$SANDBOX/r" TMPDIR="$SANDBOX/t" \
+        PATH="$WORK/bin:$CARGO_HOME/bin:/usr/local/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm-256color \
+        LANG=C.UTF-8 USER="${USER:-$(id -un)}" LOGNAME="${USER:-$(id -un)}" \
+        RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" ZIG="$WORK/zig/zig" \
+        CARGO_TARGET_DIR="$WORK/target-test" CARGO_PROFILE_DEV_DEBUG=0 \
+        ${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"} "$@"
+}
+
+new_sandbox() {
+    SANDBOX=$(mktemp -d /tmp/hv.XXXXXX)   # short: socket paths are limited
+    mkdir -p "$SANDBOX"/{c,s,d,r,t}
+}
+
+run_tests() {  # source-directory log [nextest args]; prints failing test names
+    local src=$1 log=$2 status=0 failed
+    shift 2
+    (cd "$src" && isolated cargo nextest run --locked --no-fail-fast --retries 2 "$@") >"$log" 2>&1 || status=$?
+    failed=$(sed -nE 's/^ *(TRY [0-9]+ )?(FAIL|TIMEOUT|ABORT|SIG[A-Z]+) +\[[^]]*\] +(\([ 0-9/]+\) +)?[^ ]+ +([^ ]+)$/\4/p' "$log" | sort -u)
+    if [ "$status" -ne 0 ] && [ -z "$failed" ]; then
+        tail -n 30 "$log" >&2
+        die "the tests did not run; see $log"
+    fi
+    echo "$failed"
+}
+
+test_build() {  # source-directory
+    say "Tests (several minutes)"
+    local src=$1 failed base_failed filter="" name new
+    failed=$(run_tests "$src" "$WORK/tests.log")
+    grep -m1 -E '^ *Summary' "$WORK/tests.log" || true
+    grep -qE 'Summary .* [1-9][0-9]* passed' "$WORK/tests.log" || die "no tests passed; see $WORK/tests.log"
+    [ -n "$failed" ] || return 0
+    if grep -qE 'dictation|client::voice' <<<"$failed"; then
+        echo "$failed" >&2
+        die "voice tests failed"
+    fi
+    echo "Some tests failed. Checking whether they also fail without the voice patch:"
+    echo "$failed"
+    rm -rf "$WORK/base"
+    cp -a "$src" "$WORK/base"
+    git -C "$WORK/base" apply -R "$BUILD_BUNDLE/herdr-voice.patch"
+    for name in $failed; do filter="$filter${filter:+ | }test(=$name)"; done
+    base_failed=$(run_tests "$WORK/base" "$WORK/tests-base.log" -E "$filter")
+    new=$(comm -23 <(echo "$failed") <(echo "$base_failed"))
+    rm -rf "$WORK/base"
+    [ -z "$new" ] || { echo "$new" >&2; die "these fail only with the voice patch"; }
+    echo "All of them fail without the patch too."
+}
+
+smoke_test() {  # binary
+    isolated "$1" --version >/dev/null || die "the new binary does not run"
+    isolated "$1" server >"$SANDBOX/server.log" 2>&1 &
+    local server=$! ok=0
+    for _ in $(seq 50); do
+        sleep 0.2
+        if isolated "$1" workspace create --cwd "$SANDBOX" >/dev/null 2>&1; then ok=1; break; fi
+    done
+    isolated "$1" server stop >/dev/null 2>&1 || kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+    [ $ok = 1 ] || die "the new server does not start"
+}
+
+generation() { sed -n 's/.*ENDPOINT_PROTOCOL_GENERATION: *u32 *= *\([0-9]*\);.*/\1/p' "$1/src/protocol/endpoint.rs"; }
+
+compatibility() {  # new-generation
+    local current old host remote_version
+    current=$(current_id)
+    old=$(field "$RELEASES/$current/info" generation)
+    [ -n "$1" ] || die "cannot read the new release's protocol generation"
+    if [ -n "$old" ] && [ "$old" != "$1" ] && [ -z "${ALLOW_INCOMPATIBLE:-}" ]; then
+        die "protocol generation changes from $old to $1, so remote machines may not connect; use --allow-incompatible to go ahead"
+    fi
+    host=$(cat "$STATE/remote" 2>/dev/null || true)
+    [ -n "$host" ] || return 0
+    remote_version=$(ssh -o BatchMode=yes -o ConnectTimeout=8 -- "$host" \
+        'herdr --version || ~/.local/bin/herdr --version || /opt/homebrew/bin/herdr --version' 2>/dev/null | head -n1) || true
+    echo "Remote $host runs: ${remote_version:-unknown (not reachable without a password prompt)}"
+}
+
+# Fetches, patches, builds, tests and tries a release. Changes nothing installed.
+build() {  # tag commit
+    local tag=$1 commit=$2 src="$WORK/src" zig_need free
+    mkdir -p "$WORK"
+    free=$(df -Pk "$WORK" | awk 'NR==2 {print int($4/1048576)}')
+    [ "$free" -ge "${HERDR_VOICE_MIN_FREE_GB:-12}" ] || die "only ${free} GB free in $WORK; need about 12"
+    tools
+    say "Herdr $tag (${commit:0:12}) with voice dictation"
+    fetch_commit "$HERDR_REPO" "$commit" "$src"
+    git -C "$src" apply --check "$BUILD_BUNDLE/herdr-voice.patch" 2>"$WORK/apply.log" ||
+        { cat "$WORK/apply.log" >&2; die "the voice patch does not fit $tag; keeping the current build"; }
+    git -C "$src" apply "$BUILD_BUNDLE/herdr-voice.patch"
+    zig_need=$(sed -n 's/.*minimum_zig_version *= *"\([^"]*\)".*/\1/p' "$src/vendor/libghostty-vt/build.zig.zon")
+    [ "$zig_need" = "$ZIG_VERSION" ] || die "$tag needs Zig $zig_need, which is not pinned; keeping the current build"
+    NEW_GENERATION=$(generation "$src")
+    compatibility "$NEW_GENERATION"
+    (cd "$src" && rustup toolchain install >/dev/null) || die "cannot install the Rust toolchain"
+    new_sandbox
+    trap 'rm -rf "$SANDBOX"' EXIT
+    test_build "$src"
+    say "Release build"
+    (cd "$src" && ZIG="$WORK/zig/zig" PATH="$CARGO_HOME/bin:$PATH" CARGO_TARGET_DIR="$WORK/target" \
+        cargo build --release --locked) || die "build failed; keeping the current build"
+    smoke_test "$WORK/target/release/herdr"
+}
+
+# ---- switching -------------------------------------------------------------
+
+current_id() {
+    local target
+    target=$(readlink "$BIN" 2>/dev/null || true)
+    case "$target" in
+        "$RELEASES"/*/herdr) basename "$(dirname "$target")" ;;
+        "$ROOT/original/herdr") echo original ;;
+    esac
+}
+
+remember() {  # id: becomes the newest entry
+    touch "$HISTORY"
+    { grep -vxF -- "$1" "$HISTORY" || true; echo "$1"; } > "$HISTORY.new"
+    mv "$HISTORY.new" "$HISTORY"
+}
+
+point_at() {  # binary: one rename, so herdr is never missing or half written
+    mkdir -p "$(dirname "$BIN")"
+    ln -sfn "$1" "$BIN.new"
+    mv -Tf "$BIN.new" "$BIN"
+}
+
+backup() {
+    [ -d "$CONFIG" ] || return 0
+    mkdir -p "$STATE/backups"
+    local file="$STATE/backups/$(date +%Y%m%d-%H%M%S)-$$.tar.gz"
+    tar -czf "$file" --exclude='*.sock' --exclude='*.log*' -C "$CONFIG_HOME" herdr 2>/dev/null ||
+        [ $? = 1 ] || die "cannot back up $CONFIG"   # 1: a file changed while read
+    ls -1t "$STATE/backups"/*.tar.gz | tail -n +6 | xargs -r rm -f
+    echo "Configuration and session backup: $file"
+}
+
+store_release() {  # id binary tag commit patch-sha generation
+    local staging="$RELEASES/.new-$1"
+    rm -rf "$staging" && mkdir -p "$staging"
+    install -m755 "$2" "$staging/herdr"
+    printf 'tag=%s\ncommit=%s\npatch=%s\ngeneration=%s\nsha256=%s\nbuilt=%s\n' \
+        "$3" "$4" "$5" "$6" "$(sha "$staging/herdr")" "$(date -u +%FT%TZ)" > "$staging/info"
+    [ -e "$RELEASES/$1" ] || mv "$staging" "$RELEASES/$1"
+    rm -rf "$staging"
+}
+
+# Keeps a herdr that herdr-voice did not put there, before it is replaced.
+adopt_existing() {
+    mkdir -p "$RELEASES" "$ROOT/original"
+    [ -e "$BIN" ] && [ -z "$(current_id)" ] || return 0
+    if grep -qaF "self-update is disabled in this voice-dictation build" "$BIN"; then
+        # a build from the earlier installer: keep it as something to roll back to
+        local id="earlier-$(sha "$BIN" | cut -c1-8)"
+        store_release "$id" "$BIN" unknown unknown unknown 1
+        remember "$id"
+        [ ! -f "$BIN.before-voice" ] || cp -p "$BIN.before-voice" "$ROOT/original/herdr"
+    else
+        cp -pL "$BIN" "$ROOT/original/herdr"
+    fi
+}
+
+prune() {
+    local running keep id
+    running=$(for p in /proc/[0-9]*/exe; do readlink "$p" 2>/dev/null || true; done)
+    keep=$( { tail -n "$KEEP" "$HISTORY"; current_id; } | sort -u)
+    for id in $(ls -1 "$RELEASES"); do
+        grep -qxF -- "$id" <<<"$keep" && continue
+        grep -qF -- "$RELEASES/$id/" <<<"$running" && continue   # a server still runs it
+        rm -rf "${RELEASES:?}/$id"
+        grep -vxF -- "$id" "$HISTORY" > "$HISTORY.new" || true
+        mv "$HISTORY.new" "$HISTORY"
+    done
+}
+
+activate() {  # tag commit
+    local patch id
+    patch=$(sha "$BUILD_BUNDLE/herdr-voice.patch")
+    id="${1#v}-${2:0:8}-${patch:0:8}"
+    # never overwrite a stored build: it may be the one in use
+    [ ! -e "$RELEASES/$id" ] || id="$id.$(date +%s)"
+    say "Switching to $id"
+    backup
+    adopt_existing
+    store_release "$id" "$WORK/target/release/herdr" "$1" "$2" "$patch" "$NEW_GENERATION"
+    point_at "$RELEASES/$id/herdr"
+    remember "$id"
+    prune
+    echo "Done. Running servers and sessions were left alone."
+    echo "Detach (prefix+q) and start herdr again to use the new build."
+}
+
+# ---- speech engine (built once, not by updates) ------------------------------
+
+engine() {
+    mkdir -p "$DATA"
+    # An engine from the earlier installer was built from this same commit.
+    if [ -x "$DATA/parakeet-cli" ] && [ -f "$DATA/engine-args" ] &&
+        [ "$(cat "$DATA/engine.commit" 2>/dev/null || echo "$WHISPER_COMMIT")" = "$WHISPER_COMMIT" ]; then
+        echo "$WHISPER_COMMIT" > "$DATA/engine.commit"
+        echo "Speech engine already installed; left as it is."
+        model
+        return
+    fi
+    local vulkan=OFF
+    compgen -G '/dev/dri/renderD*' >/dev/null && vulkan=ON
+    say "Speech engine (GPU via Vulkan: $vulkan)"
+    fetch_commit "$WHISPER_REPO" "$WHISPER_COMMIT" "$WORK/whisper.cpp"
+    build_engine() {  # ON|OFF
+        rm -rf "$WORK/engine"
+        cmake -S "$WORK/whisper.cpp" -B "$WORK/engine" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_VULKAN="$1" -DWHISPER_BUILD_TESTS=OFF >/dev/null &&
+        cmake --build "$WORK/engine" --target parakeet-cli -j "${CARGO_BUILD_JOBS:-$(nproc)}" >/dev/null
+    }
+    if ! build_engine $vulkan; then
+        [ $vulkan = ON ] || die "cannot build the speech engine"
+        echo "Vulkan build failed, building for CPU only."
+        vulkan=OFF
+        build_engine OFF
+    fi
+    model
+    install -m755 "$(find "$WORK/engine" -type f -name parakeet-cli | head -n1)" "$DATA/parakeet-cli"
+
+    say "Benchmark on an 11 second sample"
+    local threads args cpu gpu=999999 sample="$WORK/whisper.cpp/samples/jfk.wav"
+    threads=$(nproc); [ "$threads" -le 8 ] || threads=8
+    millis() {  # extra engine args
+        local start
+        start=$(date +%s%N)
+        "$DATA/parakeet-cli" -m "$DATA/model.bin" -t "$threads" "$@" -np -f "$sample" >/dev/null 2>&1 || { echo 999999; return; }
+        echo $((($(date +%s%N) - start) / 1000000))
+    }
+    args="-t $threads"
+    cpu=$(millis -ng); cpu=$(millis -ng)
+    echo "CPU: ${cpu} ms"
+    if [ $vulkan = ON ]; then
+        millis >/dev/null   # first run compiles the GPU shaders
+        gpu=$(millis)
+        echo "GPU: ${gpu} ms"
+        [ "$gpu" -lt "$cpu" ] || args="$args -ng"
+    else
+        args="$args -ng"
+    fi
+    [ "$cpu" -lt 999999 ] || [ "$gpu" -lt 999999 ] || die "the speech engine does not run on this machine"
+    echo "$args" > "$DATA/engine-args"
+    echo "$WHISPER_COMMIT" > "$DATA/engine.commit"
+}
+
+model() {
+    say "Speech model (640 MB, German, English and more)"
+    fetch "$MODEL_URL" "$DATA/model.bin" "$MODEL_SHA"
+    echo "verified"
+}
+
+preferences() {
+    local icons answer
+    icons=$(cat "$DATA/icons" 2>/dev/null || echo plain)
+    if [ "$icons" != nerd ] && [ -t 0 ]; then
+        printf '\nDo you see a microphone, a stop square and a cross, rather than empty boxes?\n\n      \U000f036c    \U000f04db    \U000f0156\n\n'
+        read -rp "Use these icons? [y/N] " answer
+        case "$answer" in [yYjJ]*) icons=nerd ;; *) echo "Using simple symbols." ;; esac
+    fi
+    echo "$icons" > "$DATA/icons"
+    mkdir -p "$CONFIG"
+    [ -f "$CONFIG/voice-replacements.txt" ] || printf '%s\n' \
+        '# Words the recogniser gets wrong:  heard = wanted' 'Cloud Code = Claude Code' \
+        > "$CONFIG/voice-replacements.txt"
+}
+
+install_bundle() {
+    [ "$HERE" = "$BUNDLE" ] && return
+    local staging="$ROOT/.bundle-new"
+    rm -rf "$staging" && mkdir -p "$staging" "$(dirname "$CMD")"
+    (cd "$HERE" && cp $BUNDLE_FILES SHA256SUMS "$staging/")
+    chmod +x "$staging/herdr-voice"
+    rm -rf "$BUNDLE"
+    mv "$staging" "$BUNDLE"
+    ln -sfn "$BUNDLE/herdr-voice" "$CMD"
+}
+
+# ---- commands ----------------------------------------------------------------
+
+linux_only() { [ "$(uname -s)" = Linux ] || die "this runs on Linux"; }
+
+cmd_install() {
+    linux_only
+    lock
+    verify_bundle "$HERE" "${1:-}"
+    load_pins "$HERE"
+    BUILD_BUNDLE=$HERE
+    say "Packages"
+    packages
+    build "$HERDR_TAG" "$HERDR_COMMIT"
+    engine
+    preferences
+    install_bundle
+    activate "$HERDR_TAG" "$HERDR_COMMIT"
+    [ "$(command -v herdr || true)" = "$BIN" ] || echo "NOTE: put ~/.local/bin first in PATH."
+}
+
+cmd_update() {
+    linux_only
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --accept-commit) ACCEPT_COMMIT=${2:?commit}; shift 2 ;;
+            --allow-incompatible) ALLOW_INCOMPATIBLE=1; shift ;;
+            *) die "unknown option $1" ;;
+        esac
+    done
+    lock
+    [ -d "$BUNDLE" ] || die "run install first"
+    verify_bundle "$BUNDLE"
+    load_pins "$BUNDLE"
+    BUILD_BUNDLE=$BUNDLE
+    local tag commit current patch
+    tag=$(latest_tag)
+    commit=$(tag_commit "$tag")
+    current=$(current_id)
+    patch=$(sha "$BUNDLE/herdr-voice.patch")
+    case "$current" in
+        "${tag#v}-${commit:0:8}-${patch:0:8}"*) echo "Already on $tag."; return ;;
+    esac
+    accept_commit "$tag" "$commit"
+    build "$tag" "$commit"
+    activate "$tag" "$commit"
+}
+
+cmd_check() {
+    local tag current have
+    tag=$(latest_tag)
+    current=$(current_id)
+    have=$(field "$RELEASES/$current/info" tag)
+    if [ "$have" = "$tag" ]; then
+        [ "${1:-}" = --notify ] || echo "Up to date ($tag)."
+        return
+    fi
+    echo "Herdr $tag is available (you have ${have:-no voice build}). Update with: herdr-voice update"
+    if [ "${1:-}" = --notify ] && [ "$(cat "$STATE/notified" 2>/dev/null)" != "$tag" ]; then
+        if command -v notify-send >/dev/null; then
+            notify-send "Herdr $tag is available" "Run: herdr-voice update" || return 0
+            mkdir -p "$STATE"
+            echo "$tag" > "$STATE/notified"
+        fi
+    fi
+}
+
+cmd_rollback() {
+    lock
+    local current target=${1:-} info
+    current=$(current_id)
+    [ -n "$current" ] || { [ -n "$target" ] && [ ! -e "$BIN" ]; } ||
+        die "nothing to roll back: $BIN is not managed by herdr-voice"
+    if [ "$target" = --original ]; then
+        backup
+        if [ -f "$ROOT/original/herdr" ]; then point_at "$ROOT/original/herdr"
+        else rm -f "$BIN"; fi   # herdr came from elsewhere, e.g. a system package
+        echo "Back to the Herdr from before voice dictation."
+        return
+    fi
+    if [ -z "$target" ]; then
+        if [ "$current" = original ]; then target=$(tail -n1 "$HISTORY")
+        else target=$(awk -v c="$current" '$0==c {exit} {prev=$0} END {print prev}' "$HISTORY"); fi
+    fi
+    [ -n "$target" ] || die "there is no earlier build"
+    info="$RELEASES/$target/info"
+    [ -f "$info" ] || die "no such build: $target (see: herdr-voice list)"
+    [ "$(sha "$RELEASES/$target/herdr")" = "$(field "$info" sha256)" ] || die "$target is damaged; not switching"
+    backup
+    point_at "$RELEASES/$target/herdr"
+    echo "Now on $target. Running servers and sessions were left alone; detach and start herdr again."
+}
+
+cmd_list() {
+    local current id
+    current=$(current_id)
+    [ -f "$HISTORY" ] || return 0
+    while read -r id; do
+        printf '%s %s  (%s)\n' "$([ "$id" = "$current" ] && echo '*' || echo ' ')" "$id" "$(field "$RELEASES/$id/info" built)"
+    done < "$HISTORY"
+}
+
+cmd_status() {
+    local current
+    current=$(current_id)
+    echo "Active: ${current:-not managed by herdr-voice}"
+    [ -x "$BIN" ] && "$BIN" --version
+    echo "Trusted fingerprint: $(cat "$STATE/trusted" 2>/dev/null || echo none)"
+    echo "Speech engine: $([ -x "$DATA/parakeet-cli" ] && cat "$DATA/engine-args" || echo missing)"
+    echo "Notifications: $([ -f "$UNITS/herdr-voice-check.timer" ] && echo on || echo off)"
+}
+
+cmd_notify() {
+    case "${1:-}" in
+        on)
+            mkdir -p "$UNITS"
+            printf '[Unit]\nDescription=Look for a new Herdr release\n[Service]\nType=oneshot\nExecStart=%s check --notify\n' \
+                "$CMD" > "$UNITS/herdr-voice-check.service"
+            printf '[Unit]\nDescription=Daily Herdr release check\n[Timer]\nOnStartupSec=5min\nOnUnitActiveSec=1d\n[Install]\nWantedBy=timers.target\n' \
+                > "$UNITS/herdr-voice-check.timer"
+            systemctl --user daemon-reload
+            systemctl --user enable --now herdr-voice-check.timer
+            ;;
+        off)
+            systemctl --user disable --now herdr-voice-check.timer 2>/dev/null || true
+            rm -f "$UNITS"/herdr-voice-check.{service,timer}
+            ;;
+        *) die "use: herdr-voice notify on|off" ;;
+    esac
+}
+
+cmd_remote() {
+    mkdir -p "$STATE"
+    case "${1:-}" in
+        "") cat "$STATE/remote" 2>/dev/null || echo none ;;
+        off) rm -f "$STATE/remote" ;;
+        -*) die "not a host name" ;;
+        *) echo "$1" > "$STATE/remote" ;;
+    esac
+}
+
+cmd_uninstall() {
+    lock
+    cmd_notify off
+    if [ -n "$(current_id)" ]; then
+        if [ -f "$ROOT/original/herdr" ]; then
+            cp -p "$ROOT/original/herdr" "$BIN.new" && mv -Tf "$BIN.new" "$BIN"
+        else
+            rm -f "$BIN"
+        fi
+    fi
+    rm -f "$CMD"
+    rm -rf "$ROOT" "$WORK" "$DATA"
+    echo "Removed. Backups and your configuration stay ($STATE/backups, $CONFIG)."
+}
+
+main() {
+    local command=${1:-help}
+    [ $# -eq 0 ] || shift
+    case "$command" in
+        install | update | check | rollback | list | status | notify | remote | uninstall) "cmd_$command" "$@" ;;
+        *) sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,11 @@
+Herdict: voice dictation for Herdr (unofficial)
+Copyright 2026 the Herdict contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Herdict is a set of modifications to Herdr
+(https://github.com/herdrdev/herdr), licensed under the Apache License 2.0.
+It is not affiliated with, endorsed by or supported by the Herdr project.
+"Herdr" is used only to say which software these changes apply to.
+
+herdr-voice.patch contains excerpts of Herdr's source together with this
+project's changes. It names every file it modifies or adds.

@@ -1,0 +1,59 @@
+# Herdr checkouts and build output
+/herdr-fork/
+/herdr/
+target/
+target-*/
+build/
+.zig-cache/
+zig-pkg/
+zig-out/
+
+# Toolchains, caches, downloads
+.cache/
+__pycache__/
+*.py[cod]
+node_modules/
+*.part
+*.tar.gz
+*.tar.xz
+*.zip
+
+# Speech models, engines and audio
+*.bin
+*.gguf
+*.ggml
+parakeet-cli
+*.raw
+*.pcm
+*.wav
+
+# Logs, sessions, backups and state
+*.log
+*.sock
+*.pid
+session*.json
+backups/
+*.bak
+*.orig
+*.rej
+*.before-voice
+
+# Private configuration and secrets
+.env
+.env.*
+*.local
+config.toml
+voice-replacements.txt
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.claude/
+CLAUDE.local.md
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
