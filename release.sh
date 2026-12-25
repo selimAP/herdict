@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # For maintainers: regenerates the patch from an edited Herdr checkout, then the
-# checksums, and prints the fingerprint to publish in the release notes.
+# checksums, and prints the fingerprint to put in README.md and docs/INSTALL.md.
 #
 #   HERDR_FORK=path/to/herdr ./release.sh      (default: ./herdr-fork)
 set -euo pipefail

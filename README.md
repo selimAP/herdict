@@ -2,13 +2,18 @@
 
 **Local voice dictation for Herdr.**
 
-> **Unofficial.** This is a patch that turns Herdr into a small fork. It is not an
-> official Herdr plugin and is not affiliated with or endorsed by the Herdr
-> project. Please report problems here, not to Herdr.
+> **Experimental and unofficial.** This is a patch that turns Herdr into a small
+> fork. It is not an official Herdr plugin and is not affiliated with or endorsed
+> by the Herdr project. It has seen little use beyond one machine, so expect rough
+> edges. Please report problems here, not to Herdr.
 
 Speak into the active Herdr pane. Speech is recognised locally with Parakeet TDT
 v3 (German, English and more, also mixed), and the text is pasted without being
 submitted.
+
+![Recording in a Herdr pane: waveform and timer, then the spoken sentence appears at the prompt](docs/images/demo.gif)
+
+<sub>Recorded from the patched client in a throwaway container, with a computer-generated voice.</sub>
 
 - A microphone button in the active pane, or `F9`, with waveform and timer
 - Audio is processed on your own machine and not written to disk
@@ -37,14 +42,18 @@ client is patched.
 
 ## Quick start
 
-You need the **fingerprint** from the release notes of the version you install.
-
 ```sh
 git clone https://github.com/selimAP/herdict.git
 cd herdict
-FP=<fingerprint from the release notes>
+FP=dd9fed143424de2ee41d83356f64778526e49b4582cb3e9c18bdb0f0d8f396b1
 echo "$FP  SHA256SUMS" | sha256sum -c && sha256sum -c SHA256SUMS && bash herdr-voice install "$FP"
 ```
+
+**What this check is worth:** the fingerprint and the files come from this same
+repository. It catches damaged, incomplete or mismatched files. It does **not**
+protect you if someone who can write to the repository changes both. Read
+[SECURITY.md](SECURITY.md) and, if that matters to you, the script and patch
+before installing.
 
 Requirements, updates, rollback and removal: [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -60,6 +69,8 @@ Text goes into the pane where you started, only while it is still focused.
 Otherwise the bar holds it for 10 minutes: click **insert**, **copy** or
 **discard**, or press `F9` and then `i`, `c` or `d`. Insert uses the pane focused
 at that moment.
+
+![Held text after focus moved to another pane, with insert, copy and discard](docs/images/held.png)
 
 While recording, the bar is drawn over menus too. If it cannot be drawn for two
 seconds, recording stops.
@@ -90,7 +101,8 @@ git -C herdr-fork apply ../herdr-voice.patch
 ./release.sh
 ```
 
-Publish the printed fingerprint in the release notes, not in the repository.
+Put the printed fingerprint in `README.md` and `docs/INSTALL.md`, in the same
+commit as the change.
 
 ## Security, license
 

@@ -62,8 +62,8 @@ verify_bundle() {  # directory [fingerprint]
     actual=$(sha "$dir/SHA256SUMS")
     trusted=$(cat "$STATE/trusted" 2>/dev/null || true)
     if [ -z "$given" ] && [ "$actual" != "$trusted" ] && [ -t 0 ]; then
-        echo "These files are not yet trusted. Enter the fingerprint you were given separately"
-        read -rp "(from the project's release notes, not from a file in this folder): " given
+        echo "These files are not yet trusted. Enter their fingerprint."
+        read -rp "(published in README.md; SECURITY.md says what it can and cannot prove): " given
     fi
     if [ -n "$given" ]; then
         [ "$given" = "$actual" ] || die "fingerprint mismatch: these are not the files you expect"

@@ -6,7 +6,7 @@ Use **Security → Report a vulnerability** on this repository (GitHub private
 reporting). Please do not open a public issue for it. Problems in Herdr itself go
 to the Herdr project.
 
-Only the latest release of Herdict is supported.
+Herdict is experimental. Only the current `main` branch is supported.
 
 ## Audio and text
 
@@ -22,15 +22,20 @@ Only the latest release of Herdict is supported.
 ## What is verified
 
 - `SHA256SUMS` covers the installer, the patch and `pins`; its checksum is the
-  release fingerprint.
+  fingerprint shown in the README.
 - `pins` fixes the Herdr and whisper.cpp commits and the checksums of the model,
   Zig, rustup and cargo-nextest.
 - Rust is verified by rustup, crates by `Cargo.lock`.
 
 ## What is not
 
-- The fingerprint is published by the same account as the code. It detects altered
-  or damaged files, not a compromised maintainer account.
+- **The checksums and the fingerprint live in the same repository as the files.**
+  They detect damaged, incomplete or mismatched files. Anyone who can change the
+  repository (a compromised account, or the maintainer) can change the files and
+  the checksums together, and the check will still pass. There are no signatures
+  or separately published releases.
+- To limit that risk, review the code and stay on the commit you reviewed, or keep
+  your own copy of a fingerprint and compare it later.
 - A Herdr release newer than the pinned one is trusted on first use: you confirm
   its commit, and the tag may not move afterwards.
 - Building runs code from Herdr, whisper.cpp and their dependencies with your user
